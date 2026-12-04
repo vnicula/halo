@@ -124,12 +124,23 @@ def _tokenize_splits(
     config: PreprocessingConfig,
     eos_token_ids: frozenset[int] | None,
 ) -> dict[str, Dataset]:
-    tokenize = tokenize_vlm_dataset if config.is_vlm else tokenize_dataset
+    # Packing drops the mask anyway, so a packed raw-text bake must not build it; chat and VLM rows keep theirs.
+    maskless = config.mode == "text" and config.pack_sequences and not config.is_vlm
     tokenized = {}
     for split, split_data in splits.items():
         if split_data is None:
             continue
-        rows = tokenize(split_data, tokenizer_or_processor, config, split, eos_token_ids=eos_token_ids)
+        if config.is_vlm:
+            rows = tokenize_vlm_dataset(split_data, tokenizer_or_processor, config, split, eos_token_ids=eos_token_ids)
+        else:
+            rows = tokenize_dataset(
+                split_data,
+                tokenizer_or_processor,
+                config,
+                split,
+                eos_token_ids=eos_token_ids,
+                emit_attention_mask=not maskless,
+            )
         if config.pack_sequences:
             rows = coordinated_pack(
                 rows,

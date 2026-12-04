@@ -7,7 +7,7 @@ import pytest
 from datasets import Dataset
 
 from halo.data.pipeline.map_cache_key import _closure_fingerprint, map_cache_file_name
-from halo.data.pipeline.text_rows import build_chat_row_processor
+from halo.data.pipeline.text_rows import build_batched_text_row_processor, build_chat_row_processor
 
 
 class _MockTokenizer:
@@ -69,6 +69,33 @@ def test_max_length_changes_cache_name():
     name_512 = map_cache_file_name("map", proc_512, _ds(), "tokenize", {})
     name_4096 = map_cache_file_name("map", proc_4096, _ds(), "tokenize", {})
     assert name_512 != name_4096, "max_length change did not change the cache name"
+
+
+def test_emit_attention_mask_changes_cache_name():
+    """A maskless bake writes one column, a masked one two: one must never be served the other's rows."""
+
+    class _TextMock:
+        name_or_path = "org/mock-model"
+        vocab_size = 32000
+        eos_token_id = None
+
+        def __len__(self):
+            return self.vocab_size
+
+        def __call__(self, text, **kwargs):
+            return {"input_ids": [1, 2, 3]}
+
+    tok = _TextMock()
+    ds = _ds()
+    masked = build_batched_text_row_processor(tok, max_length=512)
+    maskless = build_batched_text_row_processor(tok, max_length=512, emit_attention_mask=False)
+    name_masked = map_cache_file_name("map", masked, ds, "tokenize", {})
+    name_maskless = map_cache_file_name("map", maskless, ds, "tokenize", {})
+    assert name_masked != name_maskless, (
+        "emit_attention_mask is invisible to the cache key: a maskless bake would reuse masked rows"
+    )
+    again = build_batched_text_row_processor(tok, max_length=512, emit_attention_mask=False)
+    assert name_maskless == map_cache_file_name("map", again, ds, "tokenize", {})
 
 
 def test_eos_token_ids_change_cache_name():

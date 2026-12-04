@@ -2,6 +2,7 @@
 
 import logging
 
+import pyarrow as pa
 import pytest
 from datasets import Dataset
 from tokenizers import Tokenizer
@@ -11,6 +12,7 @@ from transformers import PreTrainedTokenizerFast
 
 from halo.data.pipeline.rejected_rows import is_valid_example
 from halo.data.pipeline.text_rows import build_batched_text_row_processor, build_text_row_processor
+from halo.data.preprocessed import preparation
 from halo.data.preprocessed.metadata import PreprocessingConfig
 from halo.data.preprocessed.preparation import preprocess_dataset
 from halo.data.preprocessed.tokenization import tokenize_dataset
@@ -194,6 +196,76 @@ def test_packed_artifact_with_a_fully_rejected_shard_matches_scalar_tokenizer(tm
     monkeypatch.setenv("HF_DATASETS_CACHE", str(tmp_path / "batched"))
     batched = preprocess_dataset(dataset, tokenizer, batched_config)["train"]
     assert list(batched) == list(scalar)
+
+
+def test_packed_text_bake_hands_the_packer_only_input_ids(tmp_path, monkeypatch):
+    """A packed raw-text bake discards the mask, so the bake must never build it: only input_ids reaches packing."""
+    monkeypatch.setenv("HF_DATASETS_CACHE", str(tmp_path))
+
+    seen = {}
+    real_pack = preparation.coordinated_pack
+
+    def spy(rows, **kwargs):
+        seen["columns"] = list(rows.column_names)
+        return real_pack(rows, **kwargs)
+
+    monkeypatch.setattr(preparation, "coordinated_pack", spy)
+    config = PreprocessingConfig(
+        model_name_or_path=MODEL, max_length=32, mode="text", pack_sequences=True, packing_strategy="bfd", num_proc=1
+    )
+    baked = preprocess_dataset(Dataset.from_dict({"text": ["alpha beta gamma"] * 40}), _tokenizer(), config)
+    assert seen["columns"] == ["input_ids"]
+    assert "attention_mask" not in baked["train"].column_names
+
+
+def test_maskless_rows_are_the_masked_rows_without_their_mask():
+    tokenizer = _tokenizer()
+    texts = ["", " \n\t ", None, 42, b"bytes", "alpha " * 5000, "beta gamma"]
+    masked = build_batched_text_row_processor(tokenizer, 4096)({"text": texts})
+    maskless = build_batched_text_row_processor(tokenizer, 4096, emit_attention_mask=False)({"text": texts})
+    assert maskless == {"input_ids": masked["input_ids"]}
+
+
+def test_maskless_batch_drops_documents_that_encode_to_no_ids():
+    """Acceptance is one rule: an empty finalized ids list is dropped with or without a mask to look at."""
+    batch = build_batched_text_row_processor(_tokenizer(), 32, append_eos=False, emit_attention_mask=False)
+    assert batch({"text": [" \n\t ", "alpha"]}) == {"input_ids": [[2]]}
+    eos_batch = build_batched_text_row_processor(_tokenizer(), 32, emit_attention_mask=False)
+    assert eos_batch({"text": [" \n\t ", "alpha"]}) == {"input_ids": [[1], [2, 1]]}
+    assert build_batched_text_row_processor(_tokenizer(), 32, emit_attention_mask=False)({"text": ["", None]}) == {
+        "input_ids": []
+    }
+
+
+def test_direct_tokenize_keeps_the_mask_even_when_the_config_packs(tmp_path, monkeypatch):
+    """The standalone tokenization row shares a packing config but never packs: its schema keeps both columns."""
+    monkeypatch.setenv("HF_DATASETS_CACHE", str(tmp_path))
+    config = PreprocessingConfig(
+        model_name_or_path=MODEL, max_length=32, mode="text", pack_sequences=True, packing_strategy="bfd", num_proc=1
+    )
+    tokenized = tokenize_dataset(Dataset.from_dict({"text": ["alpha", "", "beta gamma"]}), _tokenizer(), config)
+    assert tokenized.column_names == ["input_ids", "attention_mask"]
+    assert tokenized.data.schema.field("input_ids").type == pa.list_(pa.int32())
+    assert tokenized.data.schema.field("attention_mask").type == pa.list_(pa.int8())
+
+
+def test_maskless_schema_is_one_typed_column_even_from_an_all_rejected_shard(tmp_path, monkeypatch):
+    """An all-rejected worker writes a typed empty shard; the joined artifact must still be one ``list<int32>``."""
+    monkeypatch.setenv("HF_DATASETS_CACHE", str(tmp_path))
+    config = PreprocessingConfig(model_name_or_path=MODEL, max_length=32, mode="text", num_proc=2)
+    dataset = Dataset.from_dict({"text": [""] * 2200 + ["alpha"] * 2200})
+    tokenized = tokenize_dataset(dataset, _tokenizer(), config, emit_attention_mask=False)
+    assert tokenized.column_names == ["input_ids"]
+    assert tokenized.data.schema.field("input_ids").type == pa.list_(pa.int32())
+    assert tokenized["input_ids"][:] == [[2, 1]] * 2200
+
+
+def test_maskless_all_rejected_split_fails_loud(tmp_path, monkeypatch):
+    monkeypatch.setenv("HF_DATASETS_CACHE", str(tmp_path))
+    config = PreprocessingConfig(model_name_or_path=MODEL, max_length=32, mode="text", num_proc=2, append_eos=False)
+    dataset = Dataset.from_dict({"text": ["", " \n\t ", "", "  "]})
+    with pytest.raises(ValueError, match=r"Every example in the 'train' split was dropped.*\(4 → 0\)"):
+        tokenize_dataset(dataset, _tokenizer(), config, emit_attention_mask=False)
 
 
 if __name__ == "__main__":

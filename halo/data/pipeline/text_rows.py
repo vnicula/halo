@@ -188,9 +188,11 @@ def build_batched_text_row_processor(
     text_field: str = "text",
     append_eos: bool = True,
     truncate: bool = True,
+    emit_attention_mask: bool = True,
 ) -> Callable[[dict[str, Any]], dict[str, Any]]:
     """Batch map for a Transformers fast tokenizer, returning only the documents that survive encoding and the length
-    cap, in source order: this map is the bake's rejection filter. An all-rejected batch returns typed empty columns."""
+    cap, in source order: this map is the bake's rejection filter. An all-rejected batch returns typed empty columns.
+    ``emit_attention_mask=False`` is for a bake whose packer discards the mask: it emits ``input_ids`` alone."""
     eos_id = tokenizer.eos_token_id if append_eos else None
     cap = max_length - int(eos_id is not None) if truncate else None
 
@@ -209,11 +211,17 @@ def build_batched_text_row_processor(
         input_ids, attention_mask = [], []
         for ids in encoded:
             ids = _finish_text_ids(ids, cap, eos_id)
-            mask = [1] * len(ids)
+            row = {"input_ids": ids}
+            if emit_attention_mask:
+                row["attention_mask"] = [1] * len(ids)
             # The post-encode acceptance every bake shares: a document that encodes to no IDs is dropped.
-            if is_valid_example({"input_ids": ids, "attention_mask": mask}):
+            if is_valid_example(row):
                 input_ids.append(ids)
-                attention_mask.append(mask)
-        return {"input_ids": input_ids, "attention_mask": attention_mask}
+                if emit_attention_mask:
+                    attention_mask.append(row["attention_mask"])
+        emitted = {"input_ids": input_ids}
+        if emit_attention_mask:
+            emitted["attention_mask"] = attention_mask
+        return emitted
 
     return process_batch

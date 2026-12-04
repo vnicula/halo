@@ -68,9 +68,15 @@ _LABEL_PROBE_ROWS = 64
 # Number of documents per tokenizer call in the batched raw-text map.
 _TEXT_MAP_BATCH_ROWS = 1000
 
+
 # The raw-text map's Arrow schema: pinned so an all-rejected batch or shard writes typed empty columns rather than
-# letting ``datasets`` infer ``null`` from the only rows a worker saw. Widths match what the map inferred before.
-_TEXT_MAP_FEATURES = Features({"input_ids": Sequence(Value("int32")), "attention_mask": Sequence(Value("int8"))})
+# letting ``datasets`` infer ``null`` from the only rows a worker saw. Widths match what the map inferred before; a
+# maskless bake (one whose packer discards the mask) gets the columns it actually emits.
+def _text_map_features(emit_attention_mask: bool) -> Features:
+    features = {"input_ids": Sequence(Value("int32"))}
+    if emit_attention_mask:
+        features["attention_mask"] = Sequence(Value("int8"))
+    return Features(features)
 
 
 def _completion_only_labels(
@@ -178,13 +184,18 @@ def _reject_fully_masked_labels(tokenized: Dataset, split_name: str) -> None:
 
 
 def _row_processor(
-    config: PreprocessingConfig, tokenizer: PreTrainedTokenizer, eos_token_ids: frozenset[int] | None
+    config: PreprocessingConfig,
+    tokenizer: PreTrainedTokenizer,
+    eos_token_ids: frozenset[int] | None,
+    emit_attention_mask: bool = True,
 ) -> tuple[Callable, bool]:
     """Build the row processor and select the map's batching mode."""
     if config.mode == "text":
         # A proxy can expose the wrapped tokenizer's __class__ without inheriting its batch contract.
         batched = issubclass(type(tokenizer), PreTrainedTokenizerFast)
         build_processor = build_batched_text_row_processor if batched else build_text_row_processor
+        # Only the batched map can skip the mask; the scalar map keeps emitting it.
+        mask_knob = {"emit_attention_mask": emit_attention_mask} if batched else {}
         return (
             build_processor(
                 tokenizer=tokenizer,
@@ -192,6 +203,7 @@ def _row_processor(
                 text_field=config.text_field,
                 append_eos=config.append_eos,
                 truncate=not config.pack_sequences,
+                **mask_knob,
             ),
             batched,
         )
@@ -255,17 +267,19 @@ def tokenize_dataset(
     split_name: str = "train",
     *,
     eos_token_ids: frozenset[int] | None = None,
+    emit_attention_mask: bool = True,
 ) -> Dataset:
     """Input_ids and attention_mask, plus labels under ``train_on_completions_only``; resolves unset terminators.
     Refuses ``reasoning_effort_field`` under a template that renders no level, as run setup does, since a run training
-    the baked rows renders none of them."""
+    the baked rows renders none of them. ``emit_attention_mask=False`` is a caller's claim that it discards the mask
+    itself (the packer does), so a raw-text bake emits ``input_ids`` alone."""
     reject_unrendered_reasoning_effort(tokenizer, config.reasoning_effort_field)
     tokenizer = resolve_tokenizer_backend(tokenizer, config.tokenizer_backend)
     if config.mode != "text" and eos_token_ids is None:
         eos_token_ids = resolve_label_eos_token_ids(config, tokenizer)
 
     logger.info(f"Tokenizing {split_name} split ({len(dataset)} examples)...")
-    processor, batched = _row_processor(config, tokenizer, eos_token_ids)
+    processor, batched = _row_processor(config, tokenizer, eos_token_ids, emit_attention_mask)
     original_len = len(dataset)
     tokenized = coordinated_map(
         dataset,
@@ -275,7 +289,11 @@ def tokenize_dataset(
         # Every source column goes, as at runtime: a source `labels` column would otherwise be baked as targets.
         remove_columns=list(dataset.column_names),
         # One map task per batch of documents and one tokenizer call for the batch; chat rows keep the per-row map.
-        **({"batched": True, "batch_size": _TEXT_MAP_BATCH_ROWS, "features": _TEXT_MAP_FEATURES} if batched else {}),
+        **(
+            {"batched": True, "batch_size": _TEXT_MAP_BATCH_ROWS, "features": _text_map_features(emit_attention_mask)}
+            if batched
+            else {}
+        ),
     )
     rejection = {
         "stage": "tokenization",
