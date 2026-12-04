@@ -18,7 +18,7 @@ from halo.data.conversation import (
     reject_image_content,
     resolve_json_value,
 )
-from halo.data.pipeline.rejected_rows import build_rejection_row
+from halo.data.pipeline.rejected_rows import build_rejection_row, is_valid_example
 from halo.models.introspection.context_window import is_bounded_length
 
 _TEXT_RENDER_KNOBS = (
@@ -189,7 +189,8 @@ def build_batched_text_row_processor(
     append_eos: bool = True,
     truncate: bool = True,
 ) -> Callable[[dict[str, Any]], dict[str, Any]]:
-    """Build the batch map for a Transformers fast tokenizer, preserving each document's row position."""
+    """Batch map for a Transformers fast tokenizer, returning only the documents that survive encoding and the length
+    cap, in source order: this map is the bake's rejection filter. An all-rejected batch returns typed empty columns."""
     eos_id = tokenizer.eos_token_id if append_eos else None
     cap = max_length - int(eos_id is not None) if truncate else None
 
@@ -205,17 +206,14 @@ def build_batched_text_row_processor(
         )
         if len(encoded) != len(valid):
             raise ValueError("The tokenizer must return one input_ids sequence per text document.")
-        ids_iter = iter(encoded)
         input_ids, attention_mask = [], []
-        for text in texts:
-            if isinstance(text, str) and text:
-                ids = _finish_text_ids(next(ids_iter), cap, eos_id)
-                mask = [1] * len(ids)
-            else:
-                rejection = build_rejection_row()
-                ids, mask = rejection["input_ids"], rejection["attention_mask"]
-            input_ids.append(ids)
-            attention_mask.append(mask)
+        for ids in encoded:
+            ids = _finish_text_ids(ids, cap, eos_id)
+            mask = [1] * len(ids)
+            # The post-encode acceptance every bake shares: a document that encodes to no IDs is dropped.
+            if is_valid_example({"input_ids": ids, "attention_mask": mask}):
+                input_ids.append(ids)
+                attention_mask.append(mask)
         return {"input_ids": input_ids, "attention_mask": attention_mask}
 
     return process_batch

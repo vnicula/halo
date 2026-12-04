@@ -1,4 +1,6 @@
-"""Batch encoding preserves the raw-text bake's rows and packed artifact."""
+"""Batch encoding drops rejected raw-text rows itself and preserves the bake's rows and packed artifact."""
+
+import logging
 
 import pytest
 from datasets import Dataset
@@ -7,6 +9,7 @@ from tokenizers.models import WordLevel
 from tokenizers.pre_tokenizers import WhitespaceSplit
 from transformers import PreTrainedTokenizerFast
 
+from halo.data.pipeline.rejected_rows import is_valid_example
 from halo.data.pipeline.text_rows import build_batched_text_row_processor, build_text_row_processor
 from halo.data.preprocessed.metadata import PreprocessingConfig
 from halo.data.preprocessed.preparation import preprocess_dataset
@@ -40,11 +43,12 @@ class _ScalarTokenizer:
         return getattr(self.tokenizer, name)
 
 
-def _tokenizer(tokenizer_class=PreTrainedTokenizerFast):
+def _tokenizer(tokenizer_class=PreTrainedTokenizerFast, eos_token="<eos>"):
     vocab = {word: i for i, word in enumerate(("<unk>", "<eos>", "alpha", "beta", "gamma"))}
     backend = Tokenizer(WordLevel(vocab, unk_token="<unk>"))
     backend.pre_tokenizer = WhitespaceSplit()
-    return tokenizer_class(tokenizer_object=backend, unk_token="<unk>", eos_token="<eos>")
+    kwargs = {"eos_token": eos_token} if eos_token is not None else {}
+    return tokenizer_class(tokenizer_object=backend, unk_token="<unk>", **kwargs)
 
 
 @pytest.mark.parametrize(("truncate", "append_eos"), [(True, True), (False, True), (True, False)])
@@ -53,16 +57,35 @@ def test_batched_rows_match_scalar_rows(truncate, append_eos):
     texts = ["", " \n\t ", None, 42, b"bytes", "alpha " * 5000, "beta gamma"]
     scalar = build_text_row_processor(tokenizer, 4096, append_eos=append_eos, truncate=truncate)
     batch = build_batched_text_row_processor(tokenizer, 4096, append_eos=append_eos, truncate=truncate)
-    expected = [scalar({"text": text}) for text in texts]
+    expected = [row for row in (scalar({"text": text}) for text in texts) if is_valid_example(row)]
+    assert expected
     assert batch({"text": texts}) == {key: [row[key] for row in expected] for key in expected[0]}
 
 
-def test_all_rejected_batch_does_not_call_tokenizer():
+def test_batched_all_rejected_batch_returns_no_rows_and_does_not_tokenize():
     tokenizer = _tokenizer(_RecordingTokenizer)
     tokenizer.calls = []
     batch = build_batched_text_row_processor(tokenizer, 32)
-    assert batch({"text": ["", None]}) == {"input_ids": [[0], [0]], "attention_mask": [[0], [0]]}
+    assert batch({"text": ["", None, 42]}) == {"input_ids": [], "attention_mask": []}
     assert tokenizer.calls == []
+
+
+@pytest.mark.parametrize(
+    ("eos_token", "append_eos", "expected"),
+    [
+        # A nonempty whitespace document encodes to no IDs; with EOS enabled the appended terminator keeps it.
+        ("<eos>", True, [[1], [2, 1]]),
+        # With EOS disabled (or absent) it encodes to nothing and is dropped, exactly as the post-encode filter did.
+        ("<eos>", False, [[2]]),
+        (None, True, [[2]]),
+    ],
+)
+def test_batched_rows_drop_documents_that_encode_to_no_ids(eos_token, append_eos, expected):
+    batch = build_batched_text_row_processor(_tokenizer(eos_token=eos_token), 32, append_eos=append_eos)
+    assert batch({"text": [" \n\t ", "alpha"]}) == {
+        "input_ids": expected,
+        "attention_mask": [[1] * len(ids) for ids in expected],
+    }
 
 
 def test_text_bake_batches_valid_documents(tmp_path, monkeypatch):
@@ -77,6 +100,22 @@ def test_text_bake_batches_valid_documents(tmp_path, monkeypatch):
     assert tokenized["attention_mask"][:] == [[1, 1], [1, 1, 1]]
 
 
+def test_batched_text_bake_runs_no_separate_filter(tmp_path, monkeypatch, caplog):
+    """The map emits only ordered survivors, so the bake must not scan and filter the encoded rows again."""
+    monkeypatch.setenv("HF_DATASETS_CACHE", str(tmp_path))
+
+    def fail_filter(*args, **kwargs):
+        raise AssertionError("the batched raw-text path must not run a separate filter")
+
+    monkeypatch.setattr("halo.data.preprocessed.tokenization.coordinated_filter", fail_filter)
+    texts = ["alpha", "", "beta gamma", " \n\t "]
+    config = PreprocessingConfig(model_name_or_path=MODEL, max_length=32, mode="text", num_proc=2)
+    with caplog.at_level(logging.INFO):
+        tokenized = tokenize_dataset(Dataset.from_dict({"text": texts}), _tokenizer(), config)
+    assert tokenized["input_ids"][:] == [[2, 1], [3, 4, 1], [1]]
+    assert "Filtered out 1/4 examples" in caplog.text
+
+
 def test_batched_worker_survives_an_all_rejected_first_batch(tmp_path, monkeypatch):
     monkeypatch.setenv("HF_DATASETS_CACHE", str(tmp_path))
     config = PreprocessingConfig(model_name_or_path=MODEL, max_length=32, mode="text", num_proc=2)
@@ -84,6 +123,46 @@ def test_batched_worker_survives_an_all_rejected_first_batch(tmp_path, monkeypat
     dataset = Dataset.from_dict({"text": [""] * 1050 + ["alpha"] * 1150})
     tokenized = tokenize_dataset(dataset, _tokenizer(), config)
     assert tokenized[:] == {"input_ids": [[2, 1]] * 1150, "attention_mask": [[1, 1]] * 1150}
+
+
+@pytest.mark.parametrize("num_proc", [2, 4])
+def test_batched_text_bake_survives_a_fully_rejected_shard(tmp_path, monkeypatch, caplog, num_proc):
+    """A shard with no survivor writes a typed zero-row shard, not an untyped one the real shards cannot join."""
+    monkeypatch.setenv("HF_DATASETS_CACHE", str(tmp_path))
+    config = PreprocessingConfig(model_name_or_path=MODEL, max_length=32, mode="text", num_proc=num_proc)
+    dataset = Dataset.from_dict({"text": [""] * 2200 + ["alpha"] * 2200})
+    with caplog.at_level(logging.INFO):
+        tokenized = tokenize_dataset(dataset, _tokenizer(), config)
+    assert tokenized[:] == {"input_ids": [[2, 1]] * 2200, "attention_mask": [[1, 1]] * 2200}
+    assert "Filtered out 2200/4400 examples" in caplog.text
+
+
+def test_batched_text_bake_all_rejected_split_fails_loud(tmp_path, monkeypatch):
+    monkeypatch.setenv("HF_DATASETS_CACHE", str(tmp_path))
+    config = PreprocessingConfig(model_name_or_path=MODEL, max_length=32, mode="text", num_proc=2, append_eos=False)
+    dataset = Dataset.from_dict({"text": ["", " \n\t ", "", "  "]})
+    with pytest.raises(ValueError, match=r"Every example in the 'train' split was dropped.*\(4 → 0\)"):
+        tokenize_dataset(dataset, _tokenizer(), config)
+
+
+def test_batched_empty_input_stays_empty(tmp_path, monkeypatch):
+    monkeypatch.setenv("HF_DATASETS_CACHE", str(tmp_path))
+    config = PreprocessingConfig(model_name_or_path=MODEL, max_length=32, mode="text", num_proc=2)
+    tokenized = tokenize_dataset(Dataset.from_dict({"text": []}), _tokenizer(), config)
+    assert len(tokenized) == 0
+    assert tokenized.column_names == []
+
+
+def test_unpacked_batched_columns_match_scalar_tokenizer(tmp_path, monkeypatch):
+    monkeypatch.setenv("HF_DATASETS_CACHE", str(tmp_path))
+    tokenizer = _tokenizer()
+    config = PreprocessingConfig(model_name_or_path=MODEL, max_length=32, mode="text", num_proc=1)
+    texts = ["", " \n\t ", "alpha", "beta gamma"]
+    dataset = Dataset.from_dict({"text": texts})
+    scalar = tokenize_dataset(dataset, _ScalarTokenizer(tokenizer), config)
+    batched = tokenize_dataset(dataset, tokenizer, config)
+    assert batched.features == scalar.features
+    assert batched[:] == scalar[:]
 
 
 def test_packed_artifact_matches_scalar_tokenizer(tmp_path, monkeypatch):
@@ -97,6 +176,23 @@ def test_packed_artifact_matches_scalar_tokenizer(tmp_path, monkeypatch):
     scalar = preprocess_dataset(dataset, _ScalarTokenizer(tokenizer), config)["train"]
     monkeypatch.setenv("HF_DATASETS_CACHE", str(tmp_path / "batched"))
     batched = preprocess_dataset(dataset, tokenizer, config)["train"]
+    assert list(batched) == list(scalar)
+
+
+def test_packed_artifact_with_a_fully_rejected_shard_matches_scalar_tokenizer(tmp_path, monkeypatch):
+    """Packing sees only the survivor stream, so its global chunk boundaries must not move with the worker split."""
+    tokenizer = _tokenizer()
+    scalar_config = PreprocessingConfig(
+        model_name_or_path=MODEL, max_length=32, mode="text", pack_sequences=True, packing_strategy="bfd", num_proc=1
+    )
+    batched_config = PreprocessingConfig(
+        model_name_or_path=MODEL, max_length=32, mode="text", pack_sequences=True, packing_strategy="bfd", num_proc=4
+    )
+    dataset = Dataset.from_dict({"text": [""] * 2200 + ["alpha beta gamma"] * 2200})
+    monkeypatch.setenv("HF_DATASETS_CACHE", str(tmp_path / "scalar"))
+    scalar = preprocess_dataset(dataset, _ScalarTokenizer(tokenizer), scalar_config)["train"]
+    monkeypatch.setenv("HF_DATASETS_CACHE", str(tmp_path / "batched"))
+    batched = preprocess_dataset(dataset, tokenizer, batched_config)["train"]
     assert list(batched) == list(scalar)
 
 
