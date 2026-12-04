@@ -75,7 +75,8 @@ that reads each mode-specific knob. `PreprocessingConfig` also refuses `--pack_s
 
 Over-length rows are dropped in `chat` and `--is_vlm` mode. `--mode text` instead
 truncates each document to `--max_length` (reserving the last slot for the appended EOS), unless
-`--pack_sequences` is set.
+`--pack_sequences` is set. The Transformers fast tokenizer encodes raw documents in batches. Other tokenizers,
+including the gigatoken proxy, and chat and VLM preparation use per-row calls.
 
 If dropping empties a split the script raises and names the usual cause: a wrong
 `--conversation_field`, or an `--assistant_message_template` that does not match the rendered

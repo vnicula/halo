@@ -10,7 +10,7 @@ from datasets import Dataset, Features
 from jinja2 import TemplateError
 from PIL import UnidentifiedImageError
 from PIL.Image import DecompressionBombError
-from transformers import AutoConfig, PreTrainedTokenizer
+from transformers import AutoConfig, PreTrainedTokenizer, PreTrainedTokenizerFast
 
 from halo.data.completion_spans import (
     PACKED_SPAN_POLICY,
@@ -23,7 +23,12 @@ from halo.data.completion_spans import (
 from halo.data.conversation import TEMPLATE_COLUMN_KNOBS, reject_unsupported_media_parts, resolve_json_value
 from halo.data.pipeline.coordinated_map import coordinated_filter, coordinated_map, resolve_map_num_proc
 from halo.data.pipeline.rejected_rows import is_valid_example, report_rejected_rows
-from halo.data.pipeline.text_rows import build_chat_row_processor, build_text_row_processor, text_render_kwargs
+from halo.data.pipeline.text_rows import (
+    build_batched_text_row_processor,
+    build_chat_row_processor,
+    build_text_row_processor,
+    text_render_kwargs,
+)
 from halo.data.pipeline.vlm_rows import build_vlm_history
 from halo.data.preprocessed.metadata import PreprocessingConfig
 from halo.data.turn_markers import resolve_eos_token_ids, tokenize_response_template
@@ -59,6 +64,9 @@ _VLM_ROW_DATA_ERRORS = (
 
 # Rows the fully-masked-labels refusal probes at each end of a baked split.
 _LABEL_PROBE_ROWS = 64
+
+# Number of documents per tokenizer call in the batched raw-text map.
+_TEXT_MAP_BATCH_ROWS = 1000
 
 
 def _completion_only_labels(
@@ -154,22 +162,31 @@ def _reject_fully_masked_labels(tokenized: Dataset, split_name: str) -> None:
 
 def _row_processor(
     config: PreprocessingConfig, tokenizer: PreTrainedTokenizer, eos_token_ids: frozenset[int] | None
-) -> Callable:
-    """A packed raw-text artifact leaves the overflow to the strategy."""
+) -> tuple[Callable, bool]:
+    """Build the row processor and select the map's batching mode."""
     if config.mode == "text":
-        return build_text_row_processor(
+        # A proxy can expose the wrapped tokenizer's __class__ without inheriting its batch contract.
+        batched = issubclass(type(tokenizer), PreTrainedTokenizerFast)
+        build_processor = build_batched_text_row_processor if batched else build_text_row_processor
+        return (
+            build_processor(
+                tokenizer=tokenizer,
+                max_length=config.max_length,
+                text_field=config.text_field,
+                append_eos=config.append_eos,
+                truncate=not config.pack_sequences,
+            ),
+            batched,
+        )
+    return (
+        build_chat_row_processor(
             tokenizer=tokenizer,
             max_length=config.max_length,
-            text_field=config.text_field,
-            append_eos=config.append_eos,
-            truncate=not config.pack_sequences,
-        )
-    return build_chat_row_processor(
-        tokenizer=tokenizer,
-        max_length=config.max_length,
-        add_generation_prompt=False,
-        eos_token_ids=eos_token_ids,
-        **text_render_kwargs(config),
+            add_generation_prompt=False,
+            eos_token_ids=eos_token_ids,
+            **text_render_kwargs(config),
+        ),
+        False,
     )
 
 
@@ -231,13 +248,16 @@ def tokenize_dataset(
         eos_token_ids = resolve_label_eos_token_ids(config, tokenizer)
 
     logger.info(f"Tokenizing {split_name} split ({len(dataset)} examples)...")
+    processor, batched = _row_processor(config, tokenizer, eos_token_ids)
     tokenized = coordinated_map(
         dataset,
-        _row_processor(config, tokenizer, eos_token_ids),
+        processor,
         desc=f"tokenizing {split_name}",
         num_proc=resolve_map_num_proc(config.num_proc),
         # Every source column goes, as at runtime: a source `labels` column would otherwise be baked as targets.
         remove_columns=list(dataset.column_names),
+        # One map task per batch of documents and one tokenizer call for the batch; chat rows keep the per-row map.
+        **({"batched": True, "batch_size": _TEXT_MAP_BATCH_ROWS} if batched else {}),
     )
     tokenized = _drop_rejected_rows(
         tokenized,
