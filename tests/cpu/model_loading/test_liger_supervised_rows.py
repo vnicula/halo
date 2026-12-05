@@ -145,5 +145,20 @@ def test_every_other_loss_kwarg_is_passed_through(monkeypatch):
         assert seen[key] is value
 
 
+def test_the_cut_is_reported_once(monkeypatch, caplog):
+    """A flat A/B has to be readable from the log: one line, with the counts, on the process's first cut."""
+    monkeypatch.setattr(cross_entropy, "_subset_reported", False)
+    labels = _labels()
+    kept = int((_shifted(labels).reshape(-1) != cross_entropy.LABEL_IGNORE_INDEX).sum())
+
+    with caplog.at_level("INFO", logger="halo.model_loading.liger.cross_entropy"):
+        _call(monkeypatch, torch.randn(BATCH, SEQ, HIDDEN), labels=labels, score_supervised_only=True)
+        _call(monkeypatch, torch.randn(BATCH, SEQ, HIDDEN), labels=labels, score_supervised_only=True)
+
+    reports = [record.getMessage() for record in caplog.records if "Fused loss scores" in record.getMessage()]
+    assert len(reports) == 1, reports
+    assert f"{kept:,} of {BATCH * SEQ:,} rows" in reports[0]
+
+
 if __name__ == "__main__":
     raise SystemExit(pytest.main([__file__, "-v"]))

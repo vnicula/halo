@@ -4,6 +4,7 @@ toolkit causal-LM spec installs, and the fused head loss a caller scoring hidden
 from __future__ import annotations
 
 import functools
+import logging
 from collections.abc import Callable
 
 import torch
@@ -20,9 +21,16 @@ from halo.models.head_transform import HeadTransform, resolve_head_transform, re
 from halo.models.introspection.config_access import get_config_field
 from halo.models.introspection.unwrapping import base_transformers_model
 from halo.models.upstream.upstream_guard import resolve_cache_name, takes_legacy_cache_names
+from halo.runtime.ranks import is_global_main_process
+
+logger = logging.getLogger(__name__)
 
 # Captured before any patch so the CPU / unsupported-kwarg fallback below cannot recurse.
 _TORCH_CROSS_ENTROPY = F.cross_entropy
+
+# Once per process: the fused loss reports whether it cut the plane, so a flat A/B reads off the launch log instead of
+# being guessed at (the reason the single-device clip logs which branch it took).
+_subset_reported = False
 
 
 @functools.lru_cache(maxsize=1)
@@ -146,9 +154,23 @@ def _supervised_row_subset(hidden, labels, shift_labels):
         return None
     flat_targets = targets.reshape(-1)
     keep = flat_targets != LABEL_IGNORE_INDEX
-    if not bool(keep.any()):
+    kept = int(keep.sum())
+    if kept == 0:
         return None
+    _report_subset_once(kept, keep.numel())
     return hidden.reshape(-1, hidden.size(-1))[keep], flat_targets[keep]
+
+
+def _report_subset_once(kept: int, total: int) -> None:
+    """Say, once per process on the main rank, that the plane was cut — a flat A/B must be readable as a no-op or not.
+
+    The counts, not just the fact, because the fraction is what sizes the saving: ``kept / total`` is ``f``.
+    """
+    global _subset_reported
+    if _subset_reported or not is_global_main_process():
+        return
+    _subset_reported = True
+    logger.info(f"Fused loss scores {kept:,} of {total:,} rows: masked prompt and padding rows are never projected")
 
 
 def _fused_causal_lm_loss(
