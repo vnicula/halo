@@ -111,6 +111,17 @@ class GradientClippingMixin:
             "Tensor-parallel", self._sync_tp_replicated_grads, defer_to_optimizer=False
         )
 
+    def _install_single_device_clip(self) -> None:
+        """One device holds the whole model, so the norm is purely local and no shard needs a sync: the clip hands
+        its coefficient to the optimizer instead of paying a second pass over every gradient."""
+
+        def no_shard_sync(params: list) -> None:
+            """A single device shares its gradients with nobody."""
+
+        self.accelerator.clip_grad_norm_ = self._global_norm_clip(
+            "single-device", no_shard_sync, defer_to_optimizer=True
+        )
+
     def _install_qlora_clip(self) -> None:
         """Run the QLoRA DP average, a post-backward sweep, ahead of the norm, so every rank clips by the
         same coefficient instead of its own local one."""

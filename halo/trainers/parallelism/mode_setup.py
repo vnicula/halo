@@ -136,6 +136,9 @@ class ModeSetupMixin:
         elif self._accelerate_manages_wrap:
             reject_ep_layers_under_accelerate(self._ep_layers())
             self._log_accelerate_managed_wrap()
+            # A single-process accelerate launch wraps nothing, so it takes the plain clip like a bare one.
+            if config.stage_world_size == 1:
+                self._install_single_device_clip()
         elif config.stage_world_size > 1:
             if has_packed_quantized_params(self.model):
                 self._install_qlora_grad_sync("data parallel")
@@ -146,6 +149,10 @@ class ModeSetupMixin:
                     excluded_params=self._fsdp_excluded_params(),
                     dp_replicate_size=config.dp_replicate_size,
                 )
+        else:
+            # One device holds the whole model: nothing to shard and no collective to run before the norm.
+            self._install_single_device_clip()
+            mode = "single device"
         if mode and is_global_main_process():
             logger.info(f"✓ {mode} mode configured")
 
