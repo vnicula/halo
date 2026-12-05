@@ -136,9 +136,11 @@ class ModeSetupMixin:
         elif self._accelerate_manages_wrap:
             reject_ep_layers_under_accelerate(self._ep_layers())
             self._log_accelerate_managed_wrap()
-            # A single-process accelerate launch wraps nothing, so it takes the plain clip like a bare one.
+            # A single-process accelerate launch wraps nothing, so it takes the plain clip like a bare one. The mode is
+            # named here too, so both install sites report the clip the same way.
             if config.stage_world_size == 1:
                 self._install_single_device_clip()
+                mode = "single device"
         elif config.stage_world_size > 1:
             if has_packed_quantized_params(self.model):
                 self._install_qlora_grad_sync("data parallel")

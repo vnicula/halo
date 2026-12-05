@@ -3,6 +3,7 @@ EP/TP/FSDP/PP shards, and the primitives every clip path shares."""
 
 from __future__ import annotations
 
+import logging
 import math
 from collections.abc import Callable
 
@@ -13,7 +14,10 @@ from torch.distributed.tensor import DTensor
 
 from halo.distributed.mesh import MeshDim, dp_group, mesh_dim_names, tp_group
 from halo.hardware import current_device
+from halo.runtime.ranks import is_global_main_process
 from halo.trainers.parallelism.ep_layers import require_ep_config
+
+logger = logging.getLogger(__name__)
 
 
 def require_l2(norm_type, path: str) -> None:
@@ -153,9 +157,24 @@ class GradientClippingMixin:
                 deferred.defer_grad_scale(clip_coefficient(float(max_norm), global_norm))
             else:
                 scale_shards_to_max_norm_(local_grad_shards(params), float(max_norm), global_norm)
+            self._report_clip_path(path, deferred)
             return global_norm
 
         return clip_grad_norm_
+
+    def _report_clip_path(self, path: str, deferred_optimizer) -> None:
+        """Name, once per process, which branch the clip took: the deferred coefficient rides the optimizer's fused
+        step, or every gradient is scaled in place. The mode line reports the install; only this reports the decision,
+        and the two are otherwise indistinguishable from outside (same losses, same norms)."""
+        if getattr(self, "_clip_path_reported", False) or not is_global_main_process():
+            return
+        self._clip_path_reported = True
+        where = (
+            f"coefficient deferred to {type(deferred_optimizer).__name__}'s step"
+            if deferred_optimizer is not None
+            else "gradients scaled in place"
+        )
+        logger.info(f"Gradient clip ({path}): {where}")
 
     def _grad_scale_deferring_optimizer(self, params: list):
         """Only an optimizer exposing ``defer_grad_scale`` (AdamWBF16) whose parameters with gradients are exactly the

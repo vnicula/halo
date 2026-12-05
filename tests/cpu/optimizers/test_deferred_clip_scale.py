@@ -1,6 +1,7 @@
 """The EP and single-device clips hand their coefficient to the optimizer only when it steps exactly the clipped
 parameters that hold gradients; anything else keeps the in-place gradient scaling."""
 
+import logging
 from types import SimpleNamespace
 
 import pytest
@@ -41,12 +42,13 @@ class _RecordingOptimizer(torch.optim.Optimizer):
 
 
 class _SingleDeviceTrainer(ModeSetupMixin, GradientClippingMixin):
-    """One rank, no device mesh, no FSDP wrapper: the plain single-device launch's mode ladder."""
+    """One rank, no device mesh, no FSDP wrapper: the plain single-device launch's mode ladder. With
+    ``accelerate_managed`` it is a single-process ``accelerate launch`` instead, which owns the wrap and wraps nothing."""
 
-    def __init__(self, optimizer):
+    def __init__(self, optimizer, *, accelerate_managed: bool = False):
         self.optimizer = optimizer
         self.model = nn.Linear(4, 4)
-        self.accelerator = SimpleNamespace(clip_grad_norm_=None)
+        self.accelerator = SimpleNamespace(clip_grad_norm_=None, state=SimpleNamespace(fsdp_plugin=None))
         self.parallelism_config = SimpleNamespace(
             is_pp_mode=False,
             is_tp_mode=False,
@@ -55,12 +57,16 @@ class _SingleDeviceTrainer(ModeSetupMixin, GradientClippingMixin):
             stage_world_size=1,
             needs_ep_layers=False,
         )
-        self._accelerate_manages_wrap = False
+        self._accelerate_manages_wrap = accelerate_managed
+        self._accelerate_manages_fsdp = False
         self._device_mesh = None
         self._fsdp_wrapped = False
         self._ep_config = None
         self._pp_chain_group = None
         self._wrap_for_parallel_mode()
+
+    def _ep_layers(self) -> list:
+        return []
 
     def _get_sharded_expert_param_ids(self) -> set[int]:
         return set()
@@ -240,6 +246,41 @@ def test_a_single_device_clip_scales_in_place_when_the_step_covers_other_params(
     coefficient = clip_coefficient(MAX_NORM, norm)
     for p, before in zip(params, grads_before, strict=True):
         torch.testing.assert_close(p.grad, before * coefficient, rtol=0, atol=0)
+
+
+@pytest.mark.parametrize("accelerate_managed", (False, True), ids=("bare", "accelerate"))
+def test_both_single_device_ladders_install_and_name_the_mode(accelerate_managed, caplog):
+    """Both sites install the same clip and report it once: the bare ladder's ``else`` and accelerate's single-process
+    arm. One log line per process, the same text, or the two paths drift apart again."""
+    with caplog.at_level(logging.INFO, logger="halo.trainers.parallelism.mode_setup"):
+        trainer = _SingleDeviceTrainer(
+            SimpleNamespace(optimizer=_RecordingOptimizer(_params(2))), accelerate_managed=accelerate_managed
+        )
+
+    assert trainer.accelerator.clip_grad_norm_ is not None, "no clip installed"
+    reported = [
+        record.getMessage() for record in caplog.records if "single device mode configured" in record.getMessage()
+    ]
+    assert reported == ["✓ single device mode configured"], reported
+
+
+@pytest.mark.parametrize("deferring", (True, False), ids=("deferred", "in-place"))
+def test_the_clip_reports_which_branch_it_took_once(deferring, caplog):
+    """The mode line says a clip was installed; this one says which branch it took at clip time, once per process, so
+    a run can be read for "the fast path engaged" instead of inferring it from timings."""
+    params = _rand_params()
+    optimizer = _RecordingOptimizer(params) if deferring else AdamWBF16(_named(params[:2]))
+    trainer = _SingleDeviceTrainer(optimizer)
+
+    with caplog.at_level(logging.INFO, logger="halo.trainers.parallelism.grad_clipping"):
+        trainer.accelerator.clip_grad_norm_(params, MAX_NORM)
+        trainer.accelerator.clip_grad_norm_(params, MAX_NORM)  # A second step must not repeat the line.
+
+    reported = [
+        record.getMessage() for record in caplog.records if "Gradient clip (single-device)" in record.getMessage()
+    ]
+    assert len(reported) == 1, reported
+    assert ("deferred to _RecordingOptimizer" in reported[0]) is deferring, reported
 
 
 if __name__ == "__main__":
