@@ -116,6 +116,14 @@ There the term would silently leave the objective, so use `moe_balancing: bias_u
 forwards the flag (Zaya, Mistral 4, LFM-2, Cohere 2) passes it through to the backbone, whose router logits
 reach the output as they do unfused.
 
+A completion-only row masks its prompt tokens, and the fused loss then projects only the rows it scores: the SFT
+trainer sets the `score_supervised_only` kwarg from `train_on_completions_only`, and the loss drops every row whose
+shifted target is `ignore_index` before handing the plane to the kernel. Ignored rows contribute exactly zero to the
+loss sum and to the gradient, so the value and the token-accuracy denominator are unchanged. The selection declines,
+leaving the whole plane as before, when the hidden states are not `[batch, seq, hidden]`, when the targets' shape does
+not match them, or when no row is scored. Context parallelism scores outside the forward and pipeline parallelism
+forces the fused loss off, so both keep their own path.
+
 ### Fused loss under a multimodal wrapper
 
 A checkpoint whose `model_type` is a multimodal wrapper loads as its `*ForConditionalGeneration` class, whose own

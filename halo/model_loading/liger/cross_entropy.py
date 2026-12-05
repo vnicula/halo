@@ -127,8 +127,39 @@ def _resolve_router_logits_flag(model: nn.Module, explicit: bool | None, router_
     return True if requested else None
 
 
+def _supervised_row_subset(hidden, labels, shift_labels):
+    """``hidden`` and its targets cut to the rows the loss scores, or ``None`` when every row is scored.
+
+    Liger shifts by right-padding ``labels`` and taking ``[..., 1:]``, so the mask is built the same way; a row whose
+    target is ``ignore_index`` contributes exactly zero to the sum and to the gradient and is never projected. A
+    shape, or a batch this cannot prove has a scored row, is left to the caller's whole plane.
+    """
+    if hidden.dim() != 3:
+        return None
+    if shift_labels is None:
+        if labels is None or labels.dim() != 2 or labels.shape != hidden.shape[:2]:
+            return None
+        targets = F.pad(labels, (0, 1), value=LABEL_IGNORE_INDEX)[..., 1:]
+    elif shift_labels.shape == hidden.shape[:2]:
+        targets = shift_labels
+    else:
+        return None
+    flat_targets = targets.reshape(-1)
+    keep = flat_targets != LABEL_IGNORE_INDEX
+    if not bool(keep.any()):
+        return None
+    return hidden.reshape(-1, hidden.size(-1))[keep], flat_targets[keep]
+
+
 def _fused_causal_lm_loss(
-    model: nn.Module, transform, hidden_states: torch.Tensor, labels, shift_labels, kwargs: dict
+    model: nn.Module,
+    transform,
+    hidden_states: torch.Tensor,
+    labels,
+    shift_labels,
+    kwargs: dict,
+    *,
+    score_supervised_only: bool = False,
 ) -> tuple[torch.Tensor, torch.Tensor | None]:
     """The fused loss and token accuracy over the kept hidden states, the logit scale folded onto them."""
     if getattr(model.lm_head, "bias", None) is not None:
@@ -144,6 +175,11 @@ def _fused_causal_lm_loss(
     fused_hidden_states = transform.scale_hidden(hidden_states)
     if transform.logit_scale is not None:
         fused_hidden_states = fused_hidden_states * transform.logit_scale
+    subset = _supervised_row_subset(fused_hidden_states, labels, shift_labels) if score_supervised_only else None
+    if subset is not None:
+        # The targets ride in as ``shift_labels`` with ``labels=None``, so Liger does not shift a second time.
+        fused_hidden_states, shift_labels = subset
+        labels = None
     result = LigerForCausalLMLoss(
         hidden_states=fused_hidden_states,
         lm_head_weight=model.lm_head.weight,
@@ -179,6 +215,7 @@ def build_lce_forward(router_aux_loss_in_head: bool = False, fp32_logits: bool =
         **kwargs,
     ) -> LigerMoeCausalLMOutputWithPast:
         shift_labels = kwargs.pop("shift_labels", None)
+        score_supervised_only = kwargs.pop("score_supervised_only", None)
         # From kwargs: `honors_router_logits_flag` looks for this parameter on the forward, and declaring it would
         # report that a family whose head lacks it honors the flag, moving its router balancing off `bias_update`.
         explicit_router_logits = kwargs.pop("output_router_logits", None)
@@ -205,7 +242,13 @@ def build_lce_forward(router_aux_loss_in_head: bool = False, fp32_logits: bool =
         logits = loss = token_accuracy = None
         if skip_logits:
             loss, token_accuracy = _fused_causal_lm_loss(
-                self, transform, kept_hidden_states, labels, shift_labels, kwargs
+                self,
+                transform,
+                kept_hidden_states,
+                labels,
+                shift_labels,
+                kwargs,
+                score_supervised_only=score_supervised_only,
             )
         else:
             logits = transform.project(self.lm_head, kept_hidden_states)
