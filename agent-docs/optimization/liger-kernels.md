@@ -23,7 +23,7 @@ the family's function exactly. The applier (`halo/model_loading/liger/applier.py
 preserving its constructor signature and class name.
 
 Upstream Liger 0.8 covers Llama, Qwen2/3, Qwen3 MoE, Qwen3.5/3.6, Mistral, Mixtral, Gemma 2/3/4, GLM-4
-(incl. 4V MoE), OLMo 2/3, GptOss, Qwen3-Next, DeepSeek-V3/V4 and VLM wrappers; `qwen3_moe`, `qwen3_5*`,
+(incl. 4V MoE), OLMo 2/3, GptOss, Qwen3-Next, DeepSeek-V3/V4 and VLM wrappers; `qwen3`, `qwen3_moe`, `qwen3_5*`,
 `qwen3_next`, `gpt_oss` and `gemma4_text` are extended or corrected by a
 [delegating spec](#upstream-covered-families-the-toolkit-extends).
 
@@ -34,6 +34,7 @@ and a dash is left unfused, with the reason.
 | Model | model_type | RMSNorm | GLU MLP | RoPE | CE | FLCE |
 |---|---|:--:|:--:|:--:|:--:|:--:|
 | Mistral 4 | `mistral4` (a `mistral3` wrapper resolves through its text tower: `mistral4` here, `mistral` upstream) | ✅ | ✅ | — interleaved YARN; the llama-4 log scale follows it | ✅ | ✅ text-only checkpoints; [forced off under the wrapper](#fused-loss-under-a-multimodal-wrapper) |
+| Qwen3 | `qwen3` | ✅ upstream | ✅ upstream | ✅ upstream | — the fused loss defaults on, and the two are mutually exclusive | ✅ **default**: the toolkit's fused head, so the plane is cut to the scored rows before the projection |
 | Zaya | `zaya` | ✅ | — EP layer owns the experts | — partial rotary | ✅ | ✅ **default** |
 | DeepSeek-V4 | `deepseek_v4` | — no parity test covers the swap; the loaders cast the fp32-pinned weights to the run dtype, where the eager norm matches the kernel's output dtype | — clamped SwiGLU | — interleaved partial | ✅ | ✅ **default** |
 | Muse Glimmer | `muse_glimmer`, `muse_glimmer_text` | — no GPU row has compared upstream's swap of the `1 + w` norms with the eager forward | — not compared either | — not compared either | ✅ | — no `*ForCausalLM`; the composite's head scales and softcaps |
@@ -116,13 +117,15 @@ There the term would silently leave the objective, so use `moe_balancing: bias_u
 forwards the flag (Zaya, Mistral 4, LFM-2, Cohere 2) passes it through to the backbone, whose router logits
 reach the output as they do unfused.
 
-A completion-only row masks its prompt tokens, and the fused loss then projects only the rows it scores: the SFT
-trainer sets the `score_supervised_only` kwarg from `train_on_completions_only`, and the loss drops every row whose
-shifted target is `ignore_index` before handing the plane to the kernel. Ignored rows contribute exactly zero to the
-loss sum and to the gradient, so the value and the token-accuracy denominator are unchanged. The selection declines,
-leaving the whole plane as before, when the hidden states are not `[batch, seq, hidden]`, when the targets' shape does
-not match them, or when no row is scored. Context parallelism scores outside the forward and pipeline parallelism
-forces the fused loss off, so both keep their own path.
+A completion-only row masks its prompt tokens, and the fused loss then projects only the rows it scores: it drops
+every row whose shifted target is `ignore_index` before handing the plane to the kernel. Ignored rows contribute
+exactly zero to the loss sum and to the gradient, so the value and the token-accuracy denominator are unchanged.
+Nothing opts in — the loss decides from the targets. It declines, leaving the whole plane, when the hidden states are
+not `[batch, seq, hidden]`, when the targets' shape does not match them, when no row is masked beyond the shift's own
+last position (which every row always gives up), or under `torch.compile`, where a row count that changes every step
+would retrace the graph. Context parallelism scores outside the forward and pipeline parallelism forces the fused loss
+off, so both keep their own path. It also falls back to logits when the output head is PEFT's: the fused loss contracts
+`lm_head.weight`, so an adapter's delta on the head would be dropped silently, and the tuned module's own logits keep it.
 
 ### Fused loss under a multimodal wrapper
 
@@ -152,12 +155,13 @@ sites, warning on a request, and `cross_entropy` serves the loss.
 
 ### Upstream-covered families the toolkit extends
 
-Qwen3 MoE, Qwen3.5 / 3.6, Qwen3-Next, GptOss and Gemma 4 resolve to a Halo applier that delegates: upstream
+Qwen3, Qwen3 MoE, Qwen3.5 / 3.6, Qwen3-Next, GptOss and Gemma 4 resolve to a Halo applier that delegates: upstream
 Liger's applier runs first with every flag it declares, and the spec adds the roles it leaves eager, or takes
 over (`upstream_off`) a role upstream gets wrong for the family.
 
 | Model | model_type | Upstream applier patches | Halo's spec adds or takes over |
 |---|---|---|---|
+| Qwen3 (dense) | `qwen3` | RoPE, RMSNorm, SwiGLU (`Qwen3MLP`) | takes over the fused loss: the head is Halo's `build_lce_forward`, whose row cut upstream's own fused forward does not have. Withheld from upstream so HF's re-application at `train()` cannot bind upstream's forward over it; the family defaults to it |
 | Qwen3 MoE | `qwen3_moe` | RoPE, SwiGLU (`Qwen3MoeMLP`, `Qwen3MoeExperts`), FLCE | takes over RMSNorm with torch's fused `F.rms_norm` in the llama casting mode (`rms_norm_kernel="native"`: fp32 normalize, cast back, weight multiply in the activation dtype, as `Qwen3MoeRMSNorm` does) |
 | Qwen3.5 / 3.6 dense | `qwen3_5`, `qwen3_5_text` | RMSNorm, `Qwen3_5MLP`, FLCE | GDN gated norm → `fla` |
 | Qwen3.5 / 3.6 MoE | `qwen3_5_moe`, `qwen3_5_moe_text` | RMSNorm, FLCE | GDN gated norm → `fla`; takes over `swiglu`: shared-expert `Qwen3_5MoeMLP`, withholding upstream's [routed-expert swap](#routed-experts) |

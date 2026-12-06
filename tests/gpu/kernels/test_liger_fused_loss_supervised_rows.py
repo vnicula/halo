@@ -5,6 +5,7 @@ contribute exactly zero to the sum and to the gradient, so only GEMM ``M`` and t
 import torch
 import torch.nn as nn
 
+from halo.model_loading.liger import cross_entropy
 from halo.model_loading.liger.cross_entropy import LABEL_IGNORE_INDEX, _fused_causal_lm_loss
 from halo.models.head_transform import IDENTITY_HEAD_TRANSFORM
 from tests.common.harness import gpu_test_main, record_check
@@ -34,19 +35,18 @@ class _HeadOnly(nn.Module):
         self.training = True
 
 
-def _score(model, hidden, labels, num_items_in_batch, *, score_supervised_only: bool):
+def _score(model, hidden, labels, num_items_in_batch, *, cut_rows: bool):
+    """One fused-loss call; ``cut_rows`` off disables the automatic selection so the reference scores the whole plane."""
     model.zero_grad(set_to_none=True)
     hidden = hidden.detach().clone().requires_grad_(True)
     kwargs = {"num_items_in_batch": num_items_in_batch, "return_token_accuracy": True}
-    loss, accuracy = _fused_causal_lm_loss(
-        model,
-        IDENTITY_HEAD_TRANSFORM,
-        hidden,
-        labels,
-        None,
-        kwargs,
-        score_supervised_only=score_supervised_only,
-    )
+    original = cross_entropy._supervised_row_subset
+    if not cut_rows:
+        cross_entropy._supervised_row_subset = lambda *args: None
+    try:
+        loss, accuracy = _fused_causal_lm_loss(model, IDENTITY_HEAD_TRANSFORM, hidden, labels, None, kwargs)
+    finally:
+        cross_entropy._supervised_row_subset = original
     loss.backward()
     return loss.detach(), accuracy, model.lm_head.weight.grad.clone(), hidden.grad
 
@@ -67,11 +67,9 @@ def _check_masked_rows(device) -> None:
     candidate.load_state_dict(reference.state_dict())
 
     ref_loss, ref_accuracy, ref_weight_grad, ref_hidden_grad = _score(
-        reference, hidden, labels, num_items_in_batch, score_supervised_only=False
+        reference, hidden, labels, num_items_in_batch, cut_rows=False
     )
-    loss, accuracy, weight_grad, hidden_grad = _score(
-        candidate, hidden, labels, num_items_in_batch, score_supervised_only=True
-    )
+    loss, accuracy, weight_grad, hidden_grad = _score(candidate, hidden, labels, num_items_in_batch, cut_rows=True)
 
     shifted = torch.cat((labels[:, 1:], torch.full_like(labels[:, :1], LABEL_IGNORE_INDEX)), dim=1)
     keep = shifted.reshape(-1) != LABEL_IGNORE_INDEX
@@ -114,8 +112,8 @@ def _check_full_supervision(device) -> None:
     candidate = _HeadOnly(hidden_size, vocab_size).to(device=device, dtype=torch.bfloat16)
     candidate.load_state_dict(reference.state_dict())
 
-    ref_loss, _, _, _ = _score(reference, hidden, labels, num_items_in_batch, score_supervised_only=False)
-    loss, _, _, _ = _score(candidate, hidden, labels, num_items_in_batch, score_supervised_only=True)
+    ref_loss, _, _, _ = _score(reference, hidden, labels, num_items_in_batch, cut_rows=False)
+    loss, _, _, _ = _score(candidate, hidden, labels, num_items_in_batch, cut_rows=True)
 
     delta = abs(loss.float().item() - ref_loss.float().item())
     log(f"  full supervision: loss {ref_loss.float().item():.6f} vs {loss.float().item():.6f} (Δ{delta:.2e})")

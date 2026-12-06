@@ -1,6 +1,6 @@
 #!/usr/bin/env python
-"""``score_supervised_only`` on the fused causal-LM loss: the head projection is restricted to the rows the loss
-scores, and every guard that cannot prove a selection leaves today's whole plane in place."""
+"""The fused causal-LM loss restricted to the rows it scores: the head projection is cut to the supervised rows
+from the targets themselves, and every guard that cannot prove a selection leaves today's whole plane in place."""
 
 from __future__ import annotations
 
@@ -51,21 +51,20 @@ class _Recorder:
         return kwargs["hidden_states"].sum() * 0.0, None, torch.zeros((), dtype=torch.float32), None
 
 
-def _call(monkeypatch, hidden, labels=None, shift_labels=None, score_supervised_only=None, kwargs=None):
+def _call(monkeypatch, hidden, labels=None, shift_labels=None, kwargs=None):
     """One ``_fused_causal_lm_loss`` call against a recording stand-in; returns the model and what it was handed."""
     recorder = _Recorder()
     monkeypatch.setattr(cross_entropy, "LigerForCausalLMLoss", recorder)
     model = _model()
     kwargs = {"num_items_in_batch": torch.tensor(8)} if kwargs is None else kwargs
-    flag = {} if score_supervised_only is None else {"score_supervised_only": score_supervised_only}
-    cross_entropy._fused_causal_lm_loss(model, IDENTITY_HEAD_TRANSFORM, hidden, labels, shift_labels, kwargs, **flag)
+    cross_entropy._fused_causal_lm_loss(model, IDENTITY_HEAD_TRANSFORM, hidden, labels, shift_labels, kwargs)
     return model, recorder.kwargs, kwargs
 
 
 def test_only_the_supervised_rows_reach_the_fused_loss(monkeypatch):
     hidden = torch.randn(BATCH, SEQ, HIDDEN)
     labels = _labels()
-    model, seen, passed = _call(monkeypatch, hidden, labels=labels, score_supervised_only=True)
+    model, seen, passed = _call(monkeypatch, hidden, labels=labels)
 
     shifted = _shifted(labels)
     keep = shifted.reshape(-1) != cross_entropy.LABEL_IGNORE_INDEX
@@ -81,11 +80,26 @@ def test_only_the_supervised_rows_reach_the_fused_loss(monkeypatch):
     assert seen["hidden_size"] == model.lm_head.weight.shape[-1]
 
 
-@pytest.mark.parametrize("flag", [None, False])
-def test_without_the_flag_the_whole_plane_reaches_the_loss(monkeypatch, flag):
+def test_a_fully_supervised_batch_reaches_the_loss_whole(monkeypatch):
+    """Nothing is masked: the shift ignores each row's last target and nothing else, so a cut buys nothing."""
+    for batch in (1, 2):
+        hidden = torch.randn(batch, SEQ, HIDDEN)
+        labels = torch.randint(0, VOCAB, (batch, SEQ))
+        _, seen, _ = _call(monkeypatch, hidden, labels=labels)
+        assert seen is not None
+
+        assert int((_shifted(labels).reshape(-1) == cross_entropy.LABEL_IGNORE_INDEX).sum()) == batch
+        assert seen["hidden_states"] is hidden, f"batch {batch} was cut for one ignored row per sequence"
+        assert seen["labels"] is labels
+        assert seen["shift_labels"] is None
+
+
+def test_a_compiled_graph_keeps_the_whole_plane(monkeypatch):
+    """A row count that changes every step would retrace the graph, so the selection stands down under compile."""
+    monkeypatch.setattr(torch.compiler, "is_compiling", lambda: True)
     hidden = torch.randn(BATCH, SEQ, HIDDEN)
     labels = _labels()
-    _, seen, _ = _call(monkeypatch, hidden, labels=labels, score_supervised_only=flag)
+    _, seen, _ = _call(monkeypatch, hidden, labels=labels)
 
     assert seen["hidden_states"] is hidden
     assert seen["labels"] is labels
@@ -109,7 +123,7 @@ def test_without_the_flag_the_whole_plane_reaches_the_loss(monkeypatch, flag):
     ],
 )
 def test_a_plane_it_cannot_cut_is_passed_whole(monkeypatch, hidden, labels, shift_labels):
-    _, seen, _ = _call(monkeypatch, hidden, labels=labels, shift_labels=shift_labels, score_supervised_only=True)
+    _, seen, _ = _call(monkeypatch, hidden, labels=labels, shift_labels=shift_labels)
 
     # Every guard falls back to the whole plane, the 2-D one included.
     assert seen["hidden_states"] is hidden
@@ -121,8 +135,8 @@ def test_an_explicit_shift_labels_selects_the_same_rows(monkeypatch):
     hidden = torch.randn(BATCH, SEQ, HIDDEN)
     labels = _labels()
     shifted = _shifted(labels)
-    _, from_labels, _ = _call(monkeypatch, hidden, labels=labels, score_supervised_only=True)
-    _, from_shift, _ = _call(monkeypatch, hidden, shift_labels=shifted.contiguous(), score_supervised_only=True)
+    _, from_labels, _ = _call(monkeypatch, hidden, labels=labels)
+    _, from_shift, _ = _call(monkeypatch, hidden, shift_labels=shifted.contiguous())
 
     assert from_shift["labels"] is None
     assert torch.equal(from_shift["hidden_states"], from_labels["hidden_states"])
@@ -137,9 +151,7 @@ def test_every_other_loss_kwarg_is_passed_through(monkeypatch):
         "use_token_scaling": True,
         "label_smoothing": 0.1,
     }
-    _, seen, _ = _call(
-        monkeypatch, torch.randn(BATCH, SEQ, HIDDEN), labels=_labels(), score_supervised_only=True, kwargs=kwargs
-    )
+    _, seen, _ = _call(monkeypatch, torch.randn(BATCH, SEQ, HIDDEN), labels=_labels(), kwargs=kwargs)
 
     for key, value in kwargs.items():
         assert seen[key] is value
@@ -152,8 +164,8 @@ def test_the_cut_is_reported_once(monkeypatch, caplog):
     kept = int((_shifted(labels).reshape(-1) != cross_entropy.LABEL_IGNORE_INDEX).sum())
 
     with caplog.at_level("INFO", logger="halo.model_loading.liger.cross_entropy"):
-        _call(monkeypatch, torch.randn(BATCH, SEQ, HIDDEN), labels=labels, score_supervised_only=True)
-        _call(monkeypatch, torch.randn(BATCH, SEQ, HIDDEN), labels=labels, score_supervised_only=True)
+        _call(monkeypatch, torch.randn(BATCH, SEQ, HIDDEN), labels=labels)
+        _call(monkeypatch, torch.randn(BATCH, SEQ, HIDDEN), labels=labels)
 
     reports = [record.getMessage() for record in caplog.records if "Fused loss scores" in record.getMessage()]
     assert len(reports) == 1, reports

@@ -409,6 +409,15 @@ def test_cp_keeps_the_logits_loss_where_no_applier_offers_flce(monkeypatch, capl
     assert any("fused_linear_cross_entropy" in r.getMessage() and "does not" in r.getMessage() for r in caplog.records)
 
 
+def test_an_explicit_cross_entropy_turns_the_fused_default_off():
+    """``cross_entropy: true`` on a family whose fused loss defaults on must not resolve both — the applier refuses
+    the pair, so the explicit request would fail instead of selecting the kernel the user asked for."""
+    assert dispatch._resolves_fused_loss("qwen3", None, {}) is True
+    assert dispatch._resolves_fused_loss("qwen3", None, {"cross_entropy": True}) is False
+    layered = dispatch._layered_liger_config("qwen3", {"cross_entropy": True})
+    assert layered["cross_entropy"] is True and layered["fused_linear_cross_entropy"] is False
+
+
 def test_no_cp_leaves_no_fused_loss_stamp(monkeypatch):
     monkeypatch.setitem(dispatch._TOOLKIT_LIGER_APPLIERS, "zaya", _RecordingApplier())
     config = _zaya_like_config()

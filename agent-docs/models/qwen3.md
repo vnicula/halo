@@ -16,6 +16,7 @@ Standard transformer with GQA, RoPE, SwiGLU MLP. Stock `Qwen3ForCausalLM`, no pa
 - PP is registered for the dense family; the tie gate refuses the tied 0.6B, 1.7B and 4B checkpoints, and 8B and
   up split ([Pipeline Parallelism](../parallelism/pipeline-parallelism.md#model-support)).
 - LoRA runs under FSDP/DP and CP and is rejected at construction under TP ([PEFT](../optimization/peft.md#parallelism-compatibility)).
+- Liger: a delegating spec takes over the fused head loss and defaults it on, so a completion-only run never materializes the `[B*S, vocab]` logits plane, projects only the rows its targets score, and leaves `cross_entropy` off ([Liger Kernels](../optimization/liger-kernels.md#upstream-covered-families-the-toolkit-extends)). A PEFT-tuned output head keeps the logits path. The activation figure below was measured before this default.
 
 ### Configs
 

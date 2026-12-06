@@ -22,6 +22,7 @@ DELEGATING_SPECS = [spec for spec in LIGER_FAMILY_SPECS if spec.delegates_to_ups
 
 # Named here so deleting a spec fails rather than shrinking the sweep.
 EXPECTED_DELEGATING_TYPES = {
+    "qwen3",
     "qwen3_5",
     "qwen3_5_text",
     "qwen3_5_moe",
@@ -68,7 +69,9 @@ def test_the_delegating_families_resolve_on_the_toolkit_branch():
             f"{model_type} does not delegate to the applier liger_kernel registers for it"
         )
         spec = applier.spec
-        assert spec.rms_norm or spec.gated_rms_norm or spec.glu_mlp, f"{model_type} delegates but adds no role"
+        assert spec.rms_norm or spec.gated_rms_norm or spec.glu_mlp or spec.causal_lm, (
+            f"{model_type} delegates but adds no role"
+        )
 
 
 def test_the_taken_over_roles_are_declared_where_upstreams_variant_is_wrong():
@@ -112,10 +115,13 @@ def test_a_delegating_applier_offers_upstreams_knobs_with_the_toolkit_loss_conve
     parameters = inspect.signature(applier).parameters
     upstream = inspect.signature(applier.upstream).parameters
     assert set(parameters) == set(upstream)
-    # Liger defaults to FLCE on / CE off; the toolkit's are the reverse, because CE keeps the logits every metric
-    # reads.
-    assert parameters["cross_entropy"].default is True
-    assert parameters["fused_linear_cross_entropy"].default is False
+    # Liger defaults to FLCE on / CE off; the toolkit's are the reverse for every family that does not declare
+    # `flce_default`, because CE keeps the logits every metric reads. A family that does declares the pair it runs.
+    assert parameters["cross_entropy"].default is (not spec.flce_default)
+    assert parameters["fused_linear_cross_entropy"].default is spec.flce_default
+    if spec.upstream_off == ("fused_linear_cross_entropy",):
+        # The head is the toolkit's: upstream's forward would be bound over it by HF's re-application at train().
+        assert spec.causal_lm and applier.hands_upstream("fused_linear_cross_entropy") is False
     for name in set(upstream) - {"cross_entropy", "fused_linear_cross_entropy", "model"}:
         assert parameters[name].default == upstream[name].default, f"{name} default drifted from upstream's"
 

@@ -195,12 +195,6 @@ class DistributedSFTTrainer(DistributedTrainerMixin, SFTTrainer):
             )
             inputs["return_token_accuracy"] = True
             inputs["use_token_scaling"] = self.args.loss_type == "dft"
-            # The fused loss cuts the plane to the scored rows before the head projection. Off under torch.compile,
-            # where a row count that changes every step would retrace the graph, and off when a host carries neither
-            # switch (a stub's args, or a trainer whose config never declared the field).
-            compiled = getattr(self.args, "torch_compile", False)
-            cut_prompts = getattr(self.args, "train_on_completions_only", False)
-            inputs["score_supervised_only"] = cut_prompts and not compiled
 
     def _pad_to_cp_multiple(self, inputs) -> None:
         """Pad sequence columns in place to a multiple of ``cp_size``, with the tokenizer's pad id (never vocabulary
