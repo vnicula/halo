@@ -257,13 +257,7 @@ def warn_if_flce_unreachable(model_config: AutoConfig, trainer_name: str) -> Non
 
 
 def _layered_liger_config(model_type: str, user_overrides: dict) -> dict:
-    config = {**_LIGER_DEFAULTS, **_PER_MODEL_DEFAULTS.get(model_type, {}), **user_overrides}
-    # A user who asks for the CE kernel gets it: CE yields to an explicit ``fused_linear_cross_entropy``
-    # (``_build_liger_config``), and the reverse must hold too, or a family whose fused loss defaults on would resolve
-    # both and its applier would refuse the pair.
-    if user_overrides.get("cross_entropy") and "fused_linear_cross_entropy" not in user_overrides:
-        config["fused_linear_cross_entropy"] = False
-    return config
+    return {**_LIGER_DEFAULTS, **_PER_MODEL_DEFAULTS.get(model_type, {}), **user_overrides}
 
 
 def _resolves_fused_loss(model_type: str | None, fallback_type: str | None, user_overrides: dict) -> bool:

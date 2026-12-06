@@ -439,7 +439,6 @@ from tests.common.models import (
     TINY_COHERE2_MOE_CONFIG,
     TINY_GLM4_MOE_LITE_CONFIG,
     TINY_NEMOTRON_H_CONFIG,
-    TINY_QWEN3_CONFIG,
     TINY_QWEN4_EXP_CONFIG,
 )
 
@@ -448,7 +447,6 @@ for model_type, tiny in (
     ("cohere2_moe", TINY_COHERE2_MOE_CONFIG),
     ("glm4_moe_lite", TINY_GLM4_MOE_LITE_CONFIG),
     ("nemotron_h", TINY_NEMOTRON_H_CONFIG),
-    ("qwen3", TINY_QWEN3_CONFIG),
     ("qwen4_exp_text", TINY_QWEN4_EXP_CONFIG),
 ):
     config = CONFIG_MAPPING[model_type](**{**tiny, "attn_implementation": "eager"})

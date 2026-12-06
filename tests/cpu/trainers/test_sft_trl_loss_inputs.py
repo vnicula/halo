@@ -1,6 +1,7 @@
 #!/usr/bin/env python
 """``DistributedSFTTrainer`` forwards exactly the inputs TRL's ``SFTTrainer.compute_loss`` would.
-The trainer repeats TRL's input preparation, so a TRL release that adds, removes or changes a key fails here."""
+The trainer repeats TRL's input preparation, so a TRL release that adds or changes a key fails here.
+"""
 
 import types
 from unittest import mock
@@ -77,7 +78,7 @@ _EVAL_NO_AUX_METRICS = {**_EVAL_NO_AUX, "compute_metrics": len}
 def test_the_forward_sees_trls_loss_inputs(switches, prediction_loss_only):
     trl = _forwarded(SFTTrainer.compute_loss, _host(**switches), prediction_loss_only)
     halo = _forwarded(DistributedSFTTrainer.compute_loss, _host(**switches), prediction_loss_only)
-    assert set(trl) == set(halo)
+    assert trl.keys() == halo.keys()
     for key, value in trl.items():
         assert torch.equal(halo[key], value) if torch.is_tensor(value) else halo[key] == value, key
 

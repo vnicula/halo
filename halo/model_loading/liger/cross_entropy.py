@@ -4,7 +4,6 @@ toolkit causal-LM spec installs, and the fused head loss a caller scoring hidden
 from __future__ import annotations
 
 import functools
-import logging
 from collections.abc import Callable
 
 import torch
@@ -21,16 +20,9 @@ from halo.models.head_transform import HeadTransform, resolve_head_transform, re
 from halo.models.introspection.config_access import get_config_field
 from halo.models.introspection.unwrapping import base_transformers_model
 from halo.models.upstream.upstream_guard import resolve_cache_name, takes_legacy_cache_names
-from halo.runtime.ranks import is_global_main_process
-
-logger = logging.getLogger(__name__)
 
 # Captured before any patch so the CPU / unsupported-kwarg fallback below cannot recurse.
 _TORCH_CROSS_ENTROPY = F.cross_entropy
-
-# Once per process: the fused loss reports whether it cut the plane, so a flat A/B reads off the launch log instead of
-# being guessed at (the reason the single-device clip logs which branch it took).
-_subset_reported = False
 
 
 @functools.lru_cache(maxsize=1)
@@ -115,16 +107,6 @@ def _resolve_fused_scoring(model: nn.Module, skip_logits: bool | None, has_label
             f"so a softcap or a vocabulary cut would be dropped. Set fused_linear_cross_entropy: false "
             f"in liger_kernel_config."
         )
-    if skip_logits and type(model.lm_head).__module__.split(".")[0] == "peft":
-        # The fused loss contracts `lm_head.weight`; an adapter on the head keeps its delta in the tuner, so the fused
-        # kernel would silently train the base weight only. The tuned module's own logits keep it.
-        if is_global_main_process():
-            logger.info(
-                f"Liger fused_linear_cross_entropy off for {type(model).__name__}: its output head is a "
-                f"{type(model.lm_head).__name__} from peft, whose delta the fused kernel would drop; "
-                f"scoring the logits the tuned head returns instead."
-            )
-        skip_logits = False
     return skip_logits, transform
 
 
@@ -145,56 +127,8 @@ def _resolve_router_logits_flag(model: nn.Module, explicit: bool | None, router_
     return True if requested else None
 
 
-def _supervised_row_subset(hidden, labels, shift_labels):
-    """``hidden`` and its targets cut to the rows the loss scores, or ``None`` when every row is scored.
-
-    Liger shifts by right-padding ``labels`` and taking ``[..., 1:]``, so the mask is built the same way; a row whose
-    target is ``ignore_index`` contributes exactly zero to the sum and to the gradient and is never projected. A
-    shape this cannot cut, a batch with no masked row, and a compiled graph (a row count that changes every step
-    would retrace it) are left to the caller's whole plane.
-    """
-    if hidden.dim() != 3:
-        return None
-    if shift_labels is None:
-        if labels is None or labels.dim() != 2 or labels.shape != hidden.shape[:2]:
-            return None
-        targets = F.pad(labels, (0, 1), value=LABEL_IGNORE_INDEX)[..., 1:]
-    elif shift_labels.shape == hidden.shape[:2]:
-        targets = shift_labels
-    else:
-        return None
-    if torch.compiler.is_compiling():
-        return None
-    flat_targets = targets.reshape(-1)
-    keep = flat_targets != LABEL_IGNORE_INDEX
-    kept = int(keep.sum())
-    # The shift masks one target per row — always the last — so that many dropped rows means nothing was masked and
-    # the copy would buy nothing.
-    if kept == 0 or keep.numel() - kept <= hidden.size(0):
-        return None
-    _report_subset_once(kept, keep.numel())
-    return hidden.reshape(-1, hidden.size(-1))[keep], flat_targets[keep]
-
-
-def _report_subset_once(kept: int, total: int) -> None:
-    """Say, once per process on the main rank, that the plane was cut — a flat A/B must be readable as a no-op or not.
-
-    The counts, not just the fact, because the fraction is what sizes the saving: ``kept / total`` is ``f``.
-    """
-    global _subset_reported
-    if _subset_reported or not is_global_main_process():
-        return
-    _subset_reported = True
-    logger.info(f"Fused loss scores {kept:,} of {total:,} rows: masked prompt and padding rows are never projected")
-
-
 def _fused_causal_lm_loss(
-    model: nn.Module,
-    transform,
-    hidden_states: torch.Tensor,
-    labels,
-    shift_labels,
-    kwargs: dict,
+    model: nn.Module, transform, hidden_states: torch.Tensor, labels, shift_labels, kwargs: dict
 ) -> tuple[torch.Tensor, torch.Tensor | None]:
     """The fused loss and token accuracy over the kept hidden states, the logit scale folded onto them."""
     if getattr(model.lm_head, "bias", None) is not None:
@@ -210,11 +144,6 @@ def _fused_causal_lm_loss(
     fused_hidden_states = transform.scale_hidden(hidden_states)
     if transform.logit_scale is not None:
         fused_hidden_states = fused_hidden_states * transform.logit_scale
-    subset = _supervised_row_subset(fused_hidden_states, labels, shift_labels)
-    if subset is not None:
-        # The targets ride in as ``shift_labels`` with ``labels=None``, so Liger does not shift a second time.
-        fused_hidden_states, shift_labels = subset
-        labels = None
     result = LigerForCausalLMLoss(
         hidden_states=fused_hidden_states,
         lm_head_weight=model.lm_head.weight,
@@ -276,12 +205,7 @@ def build_lce_forward(router_aux_loss_in_head: bool = False, fp32_logits: bool =
         logits = loss = token_accuracy = None
         if skip_logits:
             loss, token_accuracy = _fused_causal_lm_loss(
-                self,
-                transform,
-                kept_hidden_states,
-                labels,
-                shift_labels,
-                kwargs,
+                self, transform, kept_hidden_states, labels, shift_labels, kwargs
             )
         else:
             logits = transform.project(self.lm_head, kept_hidden_states)

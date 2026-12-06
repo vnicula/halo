@@ -22,7 +22,6 @@ from halo.distributed.parallelism_rules import (
 )
 from halo.distributed.rank_uniform_env import agree_rank_uniform_env
 from halo.model_loading.liger.dispatch import (
-    LIGER_APPLIED_CONFIG_ATTR,
     sanitize_liger_config,
     trl_reapplication_config,
     warn_if_flce_unreachable,
@@ -346,11 +345,7 @@ class DistributedTrainerMixin(
         # HF re-applies Liger at train() on the wrapped model, bypassing the load-time filtering.
         if getattr(training_args, "use_liger_kernel", False):
             safe_config = dict(getattr(training_args, "liger_kernel_config", None) or {})
-            # Default from what the load resolved, not from a hard-coded off: a family whose FLCE default is on
-            # would have TRL's re-application undo it. `setdefault`, so an explicit user value still wins.
-            applied = getattr(model_config, LIGER_APPLIED_CONFIG_ATTR, None) or {}
-            resolved_flce = bool(applied.get("fused_linear_cross_entropy", False))
-            safe_config.setdefault("fused_linear_cross_entropy", resolved_flce)
+            safe_config.setdefault("fused_linear_cross_entropy", False)
             training_args.liger_kernel_config = trl_reapplication_config(
                 model_config,
                 sanitize_liger_config(
