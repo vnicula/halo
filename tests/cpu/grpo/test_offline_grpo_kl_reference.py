@@ -287,6 +287,7 @@ def _loss_forwards(ref_model) -> tuple[list[dict], _PeftPolicy]:
         _joined_rows=OfflineGRPOTrainer._joined_rows,
     )
     host._reference_policy = types.MethodType(LogprobScoringMixin._reference_policy, host)
+    host._loss_forward_checkpointing = types.MethodType(OfflineGRPOTrainer._loss_forward_checkpointing, host)
     inputs = {
         "prompt_input_ids": torch.zeros(1, 3, dtype=torch.long),
         "prompt_attention_mask": torch.ones(1, 3, dtype=torch.long),

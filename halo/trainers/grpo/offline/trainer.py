@@ -15,6 +15,7 @@ step's denominator."""
 
 import logging
 from collections.abc import Callable
+from contextlib import contextmanager
 from typing import Any, Union
 
 import datasets
@@ -63,6 +64,12 @@ from halo.trainers.grpo.objective.offline_loss import (
     offline_loss,
     offline_loss_normalizer,
     offline_token_objective,
+)
+from halo.trainers.grpo.offline.checkpoint_policy import (
+    decide_placement,
+    placed_checkpointing,
+    placement_target,
+    report_placement,
 )
 from halo.trainers.grpo.offline.group_rows import tokenize_offline_splits
 from halo.trainers.grpo.offline.group_sampler import GroupedLoaderMixin
@@ -350,7 +357,8 @@ class OfflineGRPOTrainer(
         input_ids, attention_mask, logits_to_keep = self._joined_rows(inputs)
         completion_mask = inputs["completion_attention_mask"]
         advantages = inputs["advantage"]  # [B], pre-computed at tokenization (no gather needed)
-        logps = self._get_per_token_logps(model, input_ids, attention_mask, logits_to_keep)
+        with self._loss_forward_checkpointing(model, input_ids, attention_mask, logits_to_keep):
+            logps = self._get_per_token_logps(model, input_ids, attention_mask, logits_to_keep)
 
         ref_logps = None
         if self.beta != 0.0:
@@ -376,6 +384,39 @@ class OfflineGRPOTrainer(
 
         self._record_sign_metrics(sample_values, advantages, completion_mask)
         return loss
+
+    @contextmanager
+    def _loss_forward_checkpointing(self, model, input_ids, attention_mask, logits_to_keep):
+        """Places gradient checkpointing for this batch's train loss forward: off when the batch's saved activations fit
+        the free device memory, today's full per-layer checkpointing when they do not. Inert outside a train-mode
+        forward with gradients (eval and reference scoring keep the flags the model was built with), under PP or CP,
+        whose stage owns its checkpointing, and on a model with no decoder stack to place on."""
+        if getattr(self, "_pp_runner", None) is not None or not torch.is_grad_enabled():
+            yield
+            return
+        unwrapped = placement_target(self.accelerator, model)
+        if unwrapped is None:
+            yield
+            return
+        tokens = self._loss_forward_tokens(unwrapped, input_ids, attention_mask, logits_to_keep)
+        dtype = next(unwrapped.parameters(), torch.empty(0)).dtype
+        placement = decide_placement(tokens, unwrapped, dtype, getattr(self.accelerator, "device", None))
+        report_placement(placement)
+        with placed_checkpointing(unwrapped, placement):
+            yield
+
+    def _loss_forward_tokens(self, unwrapped_model, input_ids, attention_mask, logits_to_keep) -> int:
+        """The token count this call's forward materializes: the flattened real count when the batch packs into one
+        varlen call, the padded numel when it does not. Asked of the pack's own predicate, so the priced call and the
+        made call cannot drift apart."""
+        spans = (
+            self._packable_row_spans(unwrapped_model, attention_mask, logits_to_keep)
+            if self._scores_full_logits
+            else None
+        )
+        if spans is not None:
+            return sum(hi - lo for lo, hi in spans[0])
+        return input_ids.numel()
 
     def _compute_cp_loss_inner(self, model, inputs, normalizer=None):
         """Reduce only each logical row's token sums. The scorer shifts the target at every shard boundary; reference
