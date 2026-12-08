@@ -3,12 +3,15 @@
 where the padded forward wastes positions, and the ``[b, C]`` log-prob grid the objective reads off it unchanged."""
 
 import logging
+import subprocess
+import sys
 import types
 
 import pytest
 import torch
 from transformers import Qwen3Config, Qwen3ForCausalLM
 
+from halo.trainers import head_projection
 from halo.trainers.grpo import logprob_scoring
 from halo.trainers.grpo.objective.offline_loss import offline_loss
 from halo.trainers.grpo.offline.trainer import OfflineGRPOTrainer
@@ -219,6 +222,91 @@ def test_the_mode_line_is_logged_once_per_process(monkeypatch, caplog):
     assert lines == [
         f"{_MODE_LINE} {int(mask.numel())} -> {int(mask.sum())} tokens ({int(mask.sum()) / mask.numel():.2f}x)"
     ]
+
+
+def _spy_chunked_head(monkeypatch) -> list[str]:
+    """Record every route-A call into the fp32 chunked sweep: route B must reach it zero times."""
+    calls = []
+    sweep = head_projection.chunked_head_logprobs
+
+    def recording(*args, **kwargs):
+        calls.append("chunked")
+        return sweep(*args, **kwargs)
+
+    monkeypatch.setattr(head_projection, "chunked_head_logprobs", recording)
+    return calls
+
+
+def test_the_head_knob_is_a_module_constant_that_defaults_to_route_a():
+    """Unset or unparsable reads as ``chunked`` (today's route A), ``bf16`` selects route B, once at import."""
+    script = (
+        "import os, sys\n"
+        "mode = sys.argv[1]\n"
+        "os.environ.pop('HALO_PACKED_LOSS_HEAD', None)\n"
+        "if mode != 'unset':\n"
+        "    os.environ['HALO_PACKED_LOSS_HEAD'] = mode\n"
+        "from halo.trainers.grpo.logprob_scoring import PACKED_LOSS_HEAD\n"
+        "print(PACKED_LOSS_HEAD)\n"
+    )
+    for mode, expected in (("unset", "chunked"), ("nonsense", "chunked"), ("BF16", "bf16")):
+        result = subprocess.run([sys.executable, "-c", script, mode], capture_output=True, text=True, check=True)
+        assert result.stdout.strip().splitlines()[-1] == expected, result.stderr
+
+
+def test_route_b_scores_the_packed_rows_with_the_bf16_head(monkeypatch, caplog):
+    """The knob on: the packed rows go through the head's logits plane and TRL's selective_log_softmax, never the
+    fp32 chunked sweep, and the grid matches the stock padded forward."""
+    monkeypatch.setattr(logprob_scoring, "PACKED_LOSS_HEAD", "bf16")
+    monkeypatch.setattr(logprob_scoring, "_packed_loss_forward_reported", False)
+    sweep = _spy_chunked_head(monkeypatch)
+    ids, mask, keep, completion_mask = _batch(_PROMPTS, _COMPLETIONS)
+    stock_model, packed_model = _tiny_qwen3(), _tiny_qwen3()
+    stock = _padded_forward(stock_model)._get_per_token_logps(stock_model, ids, mask, keep)
+    with caplog.at_level(logging.INFO, logger=logprob_scoring.__name__):
+        packed = _host(packed_model)._get_per_token_logps(packed_model, ids, mask, keep)
+
+    assert sweep == [], "route B must not reach the fp32 chunked sweep"
+    real = completion_mask.bool()
+    torch.testing.assert_close(packed[real], stock[real], **_TOL)
+    assert int(packed[~real].abs().gt(0).sum()) == 0
+    lines = [record.getMessage() for record in caplog.records if record.getMessage().startswith(_MODE_LINE)]
+    real_tokens = int(mask.sum())
+    assert lines == [
+        f"{_MODE_LINE} {int(mask.numel())} -> {real_tokens} tokens ({real_tokens / int(mask.numel()):.2f}x; bf16 head)"
+    ]
+
+
+def test_the_guard_falls_back_to_route_a_when_the_planes_do_not_fit(monkeypatch, caplog):
+    """A scored plane that cannot fit the free memory keeps the fp32 chunked head and does not claim the bf16 one."""
+    monkeypatch.setattr(logprob_scoring, "PACKED_LOSS_HEAD", "bf16")
+    monkeypatch.setattr(logprob_scoring, "_packed_loss_forward_reported", False)
+    monkeypatch.setattr(logprob_scoring, "packed_bf16_head_fits", lambda *args, **kwargs: False)
+    sweep = _spy_chunked_head(monkeypatch)
+    ids, mask, keep, completion_mask = _batch(_PROMPTS, _COMPLETIONS)
+    stock_model, packed_model = _tiny_qwen3(), _tiny_qwen3()
+    stock = _padded_forward(stock_model)._get_per_token_logps(stock_model, ids, mask, keep)
+    with caplog.at_level(logging.INFO, logger=logprob_scoring.__name__):
+        packed = _host(packed_model)._get_per_token_logps(packed_model, ids, mask, keep)
+
+    assert sweep, "a plane that does not fit must keep the fp32 chunked head"
+    real = completion_mask.bool()
+    torch.testing.assert_close(packed[real], stock[real], **_TOL)
+    lines = [record.getMessage() for record in caplog.records if record.getMessage().startswith(_MODE_LINE)]
+    assert lines and not lines[0].endswith("bf16 head)")
+
+
+def test_the_guard_sizes_the_real_scored_rows_against_the_free_memory(monkeypatch):
+    """The guard's arithmetic: ``scored_rows × vocab × FULL_LOGITS_BYTES_PER_LOGIT`` against the free bytes, at the
+    row's real vocabulary and widths."""
+    device = torch.device("cuda")
+    per_row = 151936 * logprob_scoring.FULL_LOGITS_BYTES_PER_LOGIT
+    monkeypatch.setattr(torch.cuda, "mem_get_info", lambda device=None: (3300 * per_row - 1, 0))
+    assert logprob_scoring.packed_bf16_head_fits(3300, 151936, device) is False
+    monkeypatch.setattr(torch.cuda, "mem_get_info", lambda device=None: (3300 * per_row, 0))
+    assert logprob_scoring.packed_bf16_head_fits(3300, 151936, device) is True
+    monkeypatch.setattr(torch.cuda, "mem_get_info", lambda device=None: (per_row, 0))
+    assert logprob_scoring.packed_bf16_head_fits(1, 151936, device) is True
+    assert logprob_scoring.packed_bf16_head_fits(2, 151936, device) is False
 
 
 if __name__ == "__main__":

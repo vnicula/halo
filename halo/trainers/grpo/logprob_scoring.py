@@ -15,12 +15,14 @@ import torch.nn.functional as F
 from torch import nn
 from trl import GRPOTrainer
 from trl.extras.profiling import profiling_decorator
+from trl.trainer.utils import selective_log_softmax
 
 from halo.distributed.context_parallel.sequence_chunks import cp_shift_against_full_labels
 from halo.distributed.context_parallel.ulysses_model import find_ulysses_model
 from halo.distributed.expert_parallel.deepep.capacity import bump_forward_generation
 from halo.distributed.tensor_parallel.hf_plan import plan_shards_param
 from halo.distributed.tensor_parallel.local_linears import runs_local_forward
+from halo.env import env_str
 from halo.model_loading.tokenizer_setup import resolve_tokenizer
 from halo.models.attention.selection import effective_attn_implementation
 from halo.models.forward_capture import capturing_forward_outputs
@@ -33,7 +35,7 @@ from halo.models.segment_markers import segment_markers_for
 from halo.runtime.collectives import barrier
 from halo.runtime.consensus import rank_consensus
 from halo.runtime.ranks import is_global_main_process
-from halo.trainers.full_logits_memory import LogitsWidth, verify_full_logits_fit
+from halo.trainers.full_logits_memory import LogitsWidth, fits_free_memory, verify_full_logits_fit
 from halo.trainers.grpo.packed_forward import build_packed_rows
 from halo.trainers.head_projection import HeadProjector, OutputEmbedding, resolve_output_embedding
 from halo.trainers.hidden_state_forward import HiddenStateForwardMixin
@@ -44,20 +46,43 @@ logger = logging.getLogger(__name__)
 # plus the bf16 log-softmax TRL's selective_log_softmax saves for backward.
 FULL_LOGITS_BYTES_PER_LOGIT = 4
 
+# The head the PACKED loss forward scores its real completion tokens through: ``chunked`` (the fp32 dual-tiled sweep
+# that recomputes in backward) or ``bf16`` (a bf16 logits plane through the head transform, then TRL's
+# selective_log_softmax, which saves the bf16 log-softmax plane for backward). Read once at import: a mid-run flip
+# would change the arithmetic under a recompute.
+PACKED_LOSS_HEAD = (env_str("HALO_PACKED_LOSS_HEAD", "chunked") or "chunked").strip().lower()
+if PACKED_LOSS_HEAD not in ("chunked", "bf16"):
+    logger.warning("Ignoring HALO_PACKED_LOSS_HEAD=%r: expected 'chunked' or 'bf16'.", PACKED_LOSS_HEAD)
+    PACKED_LOSS_HEAD = "chunked"
+
 # The packed loss forward's one line per process, so a 1.000 is distinguishable from a no-op.
 _packed_loss_forward_reported = False
 
 
-def report_packed_loss_forward(real_tokens: int, padded_tokens: int) -> None:
+def report_packed_loss_forward(real_tokens: int, padded_tokens: int, bf16_head: bool = False) -> None:
     """Name the sizing, once per process on the main rank, that the packed train-mode loss forward saves: the batch's
-    real body tokens against the width the padded forward computes."""
+    real body tokens against the width the padded forward computes, and the head that scored them."""
     global _packed_loss_forward_reported
     if _packed_loss_forward_reported or not is_global_main_process():
         return
     _packed_loss_forward_reported = True
     logger.info(
-        "Packed loss forward: %d -> %d tokens (%.2fx)", padded_tokens, real_tokens, real_tokens / padded_tokens
+        "Packed loss forward: %d -> %d tokens (%.2fx%s)",
+        padded_tokens,
+        real_tokens,
+        real_tokens / padded_tokens,
+        "; bf16 head" if bf16_head else "",
     )
+
+
+def packed_bf16_head_fits(scored_rows: int, vocab: int, device: torch.device) -> bool:
+    """Whether route B's ``[scored_rows, vocab]`` bf16 logits plane plus the bf16 log-softmax plane TRL saves for
+    backward fits the device's free memory, by the fatal test :func:`verify_full_logits_fit` applies. A non-CUDA
+    device (the CPU parity probes and tests) has no budget to respect."""
+    if device.type != "cuda":
+        return True
+    free_bytes, _ = torch.cuda.mem_get_info(device)
+    return fits_free_memory(scored_rows, vocab, free_bytes, bytes_per_logit=FULL_LOGITS_BYTES_PER_LOGIT)
 
 
 class RowSpan(IntEnum):
@@ -143,6 +168,17 @@ def dense_row_spans(
 
 def _completion_window(parts: Sequence[torch.Tensor], width: int) -> torch.Tensor:
     return torch.stack([F.pad(part, (0, 0) * (part.dim() - 1) + (0, width - part.size(0))) for part in parts])
+
+
+def _packed_bf16_head_logps(
+    head: HeadProjector, hidden: torch.Tensor, targets: torch.Tensor, temperature: float
+) -> torch.Tensor:
+    """Route B: the packed rows' log-probs from a bf16 ``[scored, V]`` logits plane — the head's own weight, bias,
+    adapters and family transform in the weights' dtype — then TRL's ``selective_log_softmax``. The stock padded path's
+    arithmetic (same bf16 GEMM, same log-softmax), with one micro-batch's rows batched into one GEMM instead of one
+    ``[1, T, V]`` forward per row."""
+    scaled, *dropped = head.head_inputs(hidden)
+    return selective_log_softmax(head.project(scaled, *dropped), targets, temperature=temperature)
 
 
 def rows_forward_densely(model, batch_size: int) -> bool:
@@ -417,11 +453,23 @@ class LogprobScoringMixin(HiddenStateForwardMixin):
         hidden = self._packed_hidden_state(unwrapped_model, rows)
         completion_ids = self._scored_targets(input_ids[:, -logits_to_keep:], slice(None))
         targets = torch.cat([row_ids[:width] for row_ids, width in zip(completion_ids, widths, strict=True)])
-        logps, entropies = head.logprobs(head.head_inputs(hidden), targets, self.temperature, compute_entropy)
+        bf16_head = self._packed_bf16_head(targets.numel(), head.width, hidden.device, compute_entropy)
+        report_packed_loss_forward(sum(hi - lo for lo, hi in spans), attention_mask.numel(), bf16_head)
+        if bf16_head:
+            logps = _packed_bf16_head_logps(head, hidden, targets, self.temperature)
+            entropies = None
+        else:
+            logps, entropies = head.logprobs(head.head_inputs(hidden), targets, self.temperature, compute_entropy)
         return (
             _completion_window(logps.split(widths), logits_to_keep),
             _completion_window(entropies.split(widths), logits_to_keep) if compute_entropy else None,
         )
+
+    @staticmethod
+    def _packed_bf16_head(scored_rows: int, vocab: int, device: torch.device, compute_entropy: bool) -> bool:
+        """Whether route B scores this packed batch: the knob selects it, the batch needs no entropy (its plane has no
+        entropy term), and the bf16 logits + saved log-softmax planes fit the device's free memory."""
+        return PACKED_LOSS_HEAD == "bf16" and not compute_entropy and packed_bf16_head_fits(scored_rows, vocab, device)
 
     def _packed_hidden_state(self, unwrapped_model, rows):
         """Hidden states at the rows' scored positions, from one backbone call under one EP capacity scope."""
@@ -447,7 +495,6 @@ class LogprobScoringMixin(HiddenStateForwardMixin):
         spans = self._packable_row_spans(unwrapped, attention_mask, logits_to_keep)
         if spans is None:
             return None
-        report_packed_loss_forward(sum(hi - lo for lo, hi in spans[0]), attention_mask.numel())
         logps, _ = self._chunked_forward_redirection(
             model,
             unwrapped,
