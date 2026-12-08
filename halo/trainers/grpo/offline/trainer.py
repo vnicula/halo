@@ -425,6 +425,9 @@ class OfflineGRPOTrainer(
 
     def _get_per_token_logps(self, model, input_ids, attention_mask, logits_to_keep):
         if self._scores_full_logits:
+            packed = self._packed_loss_logps(model, input_ids, attention_mask, logits_to_keep)
+            if packed is not None:
+                return packed
             # +1 because the last logit (next-token pred) is excluded below.
             logits = model(
                 input_ids=input_ids, attention_mask=attention_mask, logits_to_keep=logits_to_keep + 1

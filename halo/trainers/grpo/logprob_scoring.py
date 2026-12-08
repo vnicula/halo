@@ -44,6 +44,21 @@ logger = logging.getLogger(__name__)
 # plus the bf16 log-softmax TRL's selective_log_softmax saves for backward.
 FULL_LOGITS_BYTES_PER_LOGIT = 4
 
+# The packed loss forward's one line per process, so a 1.000 is distinguishable from a no-op.
+_packed_loss_forward_reported = False
+
+
+def report_packed_loss_forward(real_tokens: int, padded_tokens: int) -> None:
+    """Name the sizing, once per process on the main rank, that the packed train-mode loss forward saves: the batch's
+    real body tokens against the width the padded forward computes."""
+    global _packed_loss_forward_reported
+    if _packed_loss_forward_reported or not is_global_main_process():
+        return
+    _packed_loss_forward_reported = True
+    logger.info(
+        "Packed loss forward: %d -> %d tokens (%.2fx)", padded_tokens, real_tokens, real_tokens / padded_tokens
+    )
+
 
 class RowSpan(IntEnum):
     """The columns of a :func:`row_spans_on_device` table. :attr:`MALFORMED` closes the columns a stashed table keeps."""
@@ -420,6 +435,50 @@ class LogprobScoringMixin(HiddenStateForwardMixin):
             **rows.kwargs,
         ).last_hidden_state
         return hidden[0, rows.hidden_index]
+
+    def _packed_loss_logps(self, model, input_ids, attention_mask, logits_to_keep) -> torch.Tensor | None:
+        """A full-logits trainer's TRAIN-mode loss forward as ONE flattened varlen backbone call over the batch's real
+        tokens: the ``[b, logits_to_keep]`` log-probs, zero off each row's real completions, or ``None`` where the
+        padded forward is kept. The caller falls back on ``None``, so a batch the pack does not save stays on exactly
+        the path it takes today."""
+        if not (self.model.training and torch.is_grad_enabled()):
+            return None
+        unwrapped = self.accelerator.unwrap_model(model)
+        spans = self._packable_row_spans(unwrapped, attention_mask, logits_to_keep)
+        if spans is None:
+            return None
+        report_packed_loss_forward(sum(hi - lo for lo, hi in spans[0]), attention_mask.numel())
+        logps, _ = self._chunked_forward_redirection(
+            model,
+            unwrapped,
+            self._packed_loss_logps_impl,
+            unwrapped,
+            input_ids,
+            attention_mask,
+            logits_to_keep,
+            spans,
+        )
+        return logps
+
+    def _packable_row_spans(self, unwrapped_model, attention_mask, logits_to_keep):
+        """The host span table when packing the loss forward saves work, else ``None``: more than one row, one
+        contiguous real span per row, and padding for the pack to remove. A single row keeps today's path whatever its
+        padding, and so does a family whose attention reads a token's row index or runs FA4."""
+        rows = attention_mask.size(0)
+        if rows < 2 or rows_forward_densely(unwrapped_model, rows):
+            return None
+        table = row_spans_on_device(attention_mask, logits_to_keep).cpu()
+        if bool(table[:, RowSpan.MALFORMED].any()):
+            return None
+        if int(table[:, RowSpan.HI].sub(table[:, RowSpan.LO]).sum()) >= attention_mask.numel():
+            return None
+        return host_row_spans(table)
+
+    def _packed_loss_logps_impl(self, unwrapped_model, input_ids, attention_mask, logits_to_keep, spans):
+        """The redirected forward: the head's tensors are gathered here, inside the wrapper's forward."""
+        head = self._head_projector(unwrapped_model)
+        with self._scoring_with_row_spans(spans):
+            return self._packed_logps(unwrapped_model, input_ids, attention_mask, logits_to_keep, False, head)
 
     def _row_spans_for(self, attention_mask, logits_to_keep) -> tuple[list[tuple[int, int]], list[int]]:
         """:func:`dense_row_spans` of the whole batch, the spans a caller gave (:meth:`_scoring_with_row_spans`), or the
