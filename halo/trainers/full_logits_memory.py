@@ -24,18 +24,6 @@ class LogitsWidth:
     set_by: str
 
 
-def vocab_plane_bytes(scored_rows: int, vocab: int, *, bytes_per_logit: int) -> int:
-    """The bytes a ``[scored_rows, vocab]`` plane holds: a full-logits forward's peak, or the packed loss forward's
-    bf16 logits plus the bf16 log-softmax TRL's ``selective_log_softmax`` saves for backward."""
-    return scored_rows * vocab * bytes_per_logit
-
-
-def fits_free_memory(rows: int, vocab: int, free_bytes: int, *, bytes_per_logit: int) -> bool:
-    """Whether a full-vocabulary plane over ``rows`` rows fits: the fatal test :func:`full_logits_verdict` applies, for a
-    caller that guards a plane it builds after construction (the packed loss forward's bf16 head)."""
-    return vocab_plane_bytes(rows, vocab, bytes_per_logit=bytes_per_logit) <= free_bytes
-
-
 def full_logits_verdict(
     rows: int,
     rows_set_by: str,
@@ -50,7 +38,7 @@ def full_logits_verdict(
     """``(fatal, message)``, or ``None`` when the full logits fit easily. ``fatal`` is true when they do not fit at
     all, false when they take more than :data:`_FULL_LOGITS_WARN_FRACTION`. ``remedy`` names the flag that avoids the
     full logits."""
-    plane = vocab_plane_bytes(rows * width.tokens, vocab, bytes_per_logit=bytes_per_logit)
+    plane = rows * width.tokens * vocab * bytes_per_logit
     if plane <= _FULL_LOGITS_WARN_FRACTION * free_bytes:
         return None
     gib = 1024**3
