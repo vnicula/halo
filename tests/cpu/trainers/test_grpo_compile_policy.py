@@ -12,6 +12,7 @@ import types
 
 import pytest
 import torch
+from liger_kernel.transformers.rms_norm import LigerRMSNorm, LigerRMSNormFunction
 from transformers import Qwen3Config, Qwen3ForCausalLM
 
 from halo.trainers.grpo.logprob_scoring import LogprobScoringMixin
@@ -292,6 +293,51 @@ def test_the_packed_backbone_call_goes_through_the_seam(monkeypatch):
     hidden = LogprobScoringMixin._packed_hidden_state(types.SimpleNamespace(), model, rows)
     assert called == {compile_policy.BACKBONE: "Qwen3Model"}
     assert hidden.shape == (5, TINY_QWEN3_CONFIG["hidden_size"])
+
+
+def test_liger_modules_go_eager_behind_a_graph_break(monkeypatch):
+    """Liger's multi-output autograd Function asserts under this torch's Dynamo (traced, its ``apply`` hits
+    ``overwrite_tensor_vt_proxy``; liger 0.8.4 has no custom-op registration, so ``allow_in_graph`` dies in fake
+    tensors instead). The fix patches each instance's forward with ``torch.compiler.disable``: the graph breaks there,
+    the already-fused kernel runs as it does uncompiled, and the trace completes. The Triton kernel itself cannot
+    execute on CPU, so the test stubs its forward — an execution detail the traced graph never reaches, since the
+    wrapper breaks before it — and a null backend keeps the compiled regions from running: what is pinned is the
+    trace, which raises the dynamo assertion without the patch (the bite-proof run shows it by no-op'ing the scan)."""
+    monkeypatch.setattr(LigerRMSNormFunction, "forward", staticmethod(lambda ctx, *args, **kwargs: args[0]))
+    torch._dynamo.reset()
+
+    class LigerTiny(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.norm = LigerRMSNorm(8)
+            self.proj = torch.nn.Linear(8, 8)
+
+        def forward(self, x):
+            return self.proj(self.norm(x))
+
+    tiny = LigerTiny().train()
+    class_forward = LigerRMSNorm.forward
+    assert compile_policy.eager_under_compile(tiny) == 1
+    assert getattr(tiny.norm, "_eager_under_compile", False) and tiny.norm.forward is not class_forward
+    assert LigerRMSNorm.forward is class_forward, "the third-party class must stay untouched"
+    assert compile_policy.eager_under_compile(tiny) == 1, "the patch is idempotent"
+    assert not any(getattr(m, "_eager_under_compile", False) for m in tiny.proj.modules())
+
+    x = torch.randn(2, 4, 8)
+    compiled = torch.compile(tiny, dynamic=True)
+    torch.testing.assert_close(compiled(x), tiny(x), rtol=1e-5, atol=1e-6)
+
+
+def test_the_engagement_log_names_the_eager_modules(monkeypatch, caplog):
+    """A run whose model carries liger modules says so in the engagement line; without them the line is unchanged."""
+    monkeypatch.setattr(compile_policy, "_reported", set())
+    monkeypatch.setattr(compile_policy, "is_global_main_process", lambda: True)
+    with caplog.at_level(logging.INFO, logger=compile_policy.__name__):
+        compile_policy.report_compiled(compile_policy.MODEL, 3.2, eager=72)
+        compile_policy.report_compiled(compile_policy.BACKBONE, 5.0, eager=0)
+    lines = [record.getMessage() for record in caplog.records]
+    assert lines[0].endswith("(model compiled in 3.2s; 72 liger modules eager)")
+    assert lines[1].endswith("(backbone compiled in 5.0s)")
 
 
 if __name__ == "__main__":

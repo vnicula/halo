@@ -60,10 +60,10 @@ class CompiledForward:
     wraps the module. A run's first step carries this cost once, which is what lets an A/B attribute a slow step 1.
     """
 
-    __slots__ = ("_callable", "_kind", "_seconds")
+    __slots__ = ("_callable", "_kind", "_seconds", "_eager")
 
-    def __init__(self, callable_, kind: str):
-        self._callable, self._kind, self._seconds = callable_, kind, None
+    def __init__(self, callable_, kind: str, eager: int = 0):
+        self._callable, self._kind, self._seconds, self._eager = callable_, kind, None, eager
 
     def __call__(self, *args, **kwargs):
         first = self._seconds is None
@@ -71,7 +71,7 @@ class CompiledForward:
         output = self._callable(*args, **kwargs)
         if first:
             self._seconds = time.perf_counter() - started
-            report_compiled(self._kind, self._seconds)
+            report_compiled(self._kind, self._seconds, self._eager)
         return output
 
     @property
@@ -108,6 +108,27 @@ def _remember(module, kind: str, compiled: CompiledForward) -> None:
         _COMPILED.popitem(last=False)
 
 
+def eager_under_compile(module) -> int:
+    """Run the Liger modules under ``module`` eager behind a graph break, returning how many were found.
+
+    Liger swaps a fused Triton kernel in behind a multi-output ``autograd.Function``, and this torch's Dynamo cannot
+    trace that call: its wrapping of ``apply`` asserts (torch 2.11, liger 0.8.4 ships no custom-op registration, so
+    ``allow_in_graph`` dies in fake-tensor propagation instead). The kernels are already fused single launches, so the
+    compiled graph breaks at each one and the kernel runs exactly as it does uncompiled — the same stance as
+    ``halo.kernels.hyper_connection``'s own fused kernels — while the fusion win comes from the code around them.
+    The patch is per instance and idempotent, so it never touches the third-party class and never double wraps."""
+    if not isinstance(module, torch.nn.Module):
+        return 0
+    found = 0
+    for sub in module.modules():
+        if type(sub).__module__.split(".", 1)[0] == "liger_kernel":
+            found += 1
+            if not getattr(sub, "_eager_under_compile", False):
+                sub.forward = torch.compiler.disable(sub.forward)
+                sub._eager_under_compile = True
+    return found
+
+
 def compiled_forward(module, kind: str):
     """The callable the loss forward should call: ``module`` itself off or inert, else its compiled wrapper.
 
@@ -121,7 +142,8 @@ def compiled_forward(module, kind: str):
         return module
     compiled = _entry(module, kind)
     if compiled is None:
-        compiled = CompiledForward(torch.compile(module, dynamic=True, mode=MODE_OF[POLICY]), kind)
+        eager = eager_under_compile(module)
+        compiled = CompiledForward(torch.compile(module, dynamic=True, mode=MODE_OF[POLICY]), kind, eager)
         _remember(module, kind, compiled)
     return compiled
 
@@ -129,13 +151,15 @@ def compiled_forward(module, kind: str):
 _reported: set[str] = set()
 
 
-def report_compiled(kind: str, seconds: float) -> None:
+def report_compiled(kind: str, seconds: float, eager: int = 0) -> None:
     """Log the engagement once per process and callable on the global main rank, with the first trace's wall time.
 
     A steady run prints one line; the set is keyed by callable because the padded and the packed loss forward are two
-    graphs, and a run that packs only some batches compiles both.
+    graphs, and a run that packs only some batches compiles both. ``eager`` names the Liger modules the compiled graph
+    breaks at, so a run's log says why those kernels did not fuse.
     """
     if not is_global_main_process() or kind in _reported:
         return
     _reported.add(kind)
-    logger.info(f"Compile policy: {POLICY} on {LABEL} ({kind} compiled in {seconds:.1f}s)")
+    tail = f"; {eager} liger modules eager" if eager else ""
+    logger.info(f"Compile policy: {POLICY} on {LABEL} ({kind} compiled in {seconds:.1f}s{tail})")
