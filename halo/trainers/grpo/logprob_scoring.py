@@ -34,8 +34,6 @@ from halo.runtime.collectives import barrier
 from halo.runtime.consensus import rank_consensus
 from halo.runtime.ranks import is_global_main_process
 from halo.trainers.full_logits_memory import LogitsWidth, verify_full_logits_fit
-from halo.trainers.grpo.offline import compile_policy
-from halo.trainers.grpo.offline.compile_policy import compiled_forward
 from halo.trainers.grpo.packed_forward import build_packed_rows
 from halo.trainers.head_projection import HeadProjector, OutputEmbedding, resolve_output_embedding
 from halo.trainers.hidden_state_forward import HiddenStateForwardMixin
@@ -429,8 +427,7 @@ class LogprobScoringMixin(HiddenStateForwardMixin):
         """Hidden states at the rows' scored positions, from one backbone call under one EP capacity scope."""
         bump_forward_generation()
         backbone = hidden_state_backbone(unwrapped_model)
-        forward = compiled_forward(backbone, compile_policy.BACKBONE)
-        hidden = forward(
+        hidden = backbone(
             input_ids=rows.input_ids,
             attention_mask=None,
             position_ids=rows.position_ids,
