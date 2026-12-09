@@ -39,7 +39,7 @@ def test_the_default_policy_is_adaptive(monkeypatch):
     for knob in (policy.POLICY_KNOB, policy.STRIDE_KNOB, policy.SAFETY_KNOB):
         monkeypatch.delenv(knob, raising=False)
     reloaded = importlib.reload(policy)
-    assert (reloaded.POLICY, reloaded.STRIDE_LAYERS, reloaded.SAFETY) == ("adaptive", 2, 2.0)
+    assert (reloaded.POLICY, reloaded.STRIDE_LAYERS, reloaded.SAFETY) == ("adaptive", 2, 2.5)
 
 
 def test_the_env_knobs_are_read_at_import(monkeypatch):
@@ -75,10 +75,10 @@ def test_out_of_range_numbers_fall_back_to_the_defaults(monkeypatch, caplog):
     monkeypatch.setenv(policy.SAFETY_KNOB, "0.5")
     with caplog.at_level(logging.WARNING, logger=policy.__name__):
         assert policy._read_stride() == 2
-        assert policy._read_safety() == 2.0
+        assert policy._read_safety() == 2.5
     assert len(caplog.records) == 2
     monkeypatch.setenv(policy.SAFETY_KNOB, "not-a-number")
-    assert policy._read_safety() == 2.0
+    assert policy._read_safety() == 2.5
 
 
 def test_policy_layer_keeps_todays_checkpointing_on(model, monkeypatch):
@@ -112,7 +112,7 @@ def test_adaptive_on_a_cpu_device_trivially_fits(model, monkeypatch):
 
 def test_a_batch_that_does_not_fit_keeps_full_checkpointing(model, monkeypatch):
     """Force the predicate's other side: this config's 8.8k-token estimate against 256 MiB free leaves today's flags
-    on (the estimate is 270 MB, and the safety multiplier is 2)."""
+    on (the estimate is 270 MB, and the safety multiplier is 2.5)."""
     monkeypatch.setattr(policy, "POLICY", "adaptive")
     monkeypatch.setattr(policy, "free_device_bytes", lambda device: 256 * 1024**2)
     decided = policy.decide_placement(8800, model, torch.bfloat16, torch.device("cuda:0"))

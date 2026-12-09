@@ -26,7 +26,12 @@ SAFETY_KNOB = "HALO_GRPO_ACTIVATION_SAFETY"
 ADAPTIVE, LAYER, NONE, STRIDE = "adaptive", "layer", "none", "stride"
 POLICIES = (ADAPTIVE, LAYER, NONE, STRIDE)
 DEFAULT_STRIDE = 2
-DEFAULT_SAFETY = 2.0
+# The estimate prices the tensors a train forward SAVES; the transients a backward adds on top are covered by this
+# factor. Measured on the row (grpo-g2-ab): true activations ran 1.57x the estimate at ~3.3k real tokens, so 2.0
+# left only ~1.27x of true headroom — 2.5 restores it for smaller hosts and sibling rows. The judged row is
+# unaffected: at both its points the estimate times 2.5 (1.8-4.5 and 24-35.5 GiB) still fits the ~131.7 GiB the
+# launch log measured free, so engagement is identical and the banked A/B verdict transfers (logs/2026-12-08-grpo-g2-ab-verdict.md).
+DEFAULT_SAFETY = 2.5
 
 
 def _read_policy() -> str:
