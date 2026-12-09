@@ -65,12 +65,14 @@ from halo.trainers.grpo.objective.offline_loss import (
     offline_loss_normalizer,
     offline_token_objective,
 )
+from halo.trainers.grpo.offline import compile_policy
 from halo.trainers.grpo.offline.checkpoint_policy import (
     decide_placement,
     placed_checkpointing,
     placement_target,
     report_placement,
 )
+from halo.trainers.grpo.offline.compile_policy import compiled_forward
 from halo.trainers.grpo.offline.group_rows import tokenize_offline_splits
 from halo.trainers.grpo.offline.group_sampler import GroupedLoaderMixin
 from halo.trainers.grpo.offline.offline_rules import (
@@ -470,7 +472,8 @@ class OfflineGRPOTrainer(
             if packed is not None:
                 return packed
             # +1 because the last logit (next-token pred) is excluded below.
-            logits = model(
+            forward = compiled_forward(model, compile_policy.MODEL)
+            logits = forward(
                 input_ids=input_ids, attention_mask=attention_mask, logits_to_keep=logits_to_keep + 1
             ).logits
             logits = logits[:, :-1, :]  # (B, L-1, V)
