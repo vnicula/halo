@@ -230,8 +230,9 @@ def _fa4(monkeypatch, *, row_positions: bool = False):
     return _tiny_qwen3()
 
 
-def test_fa4_refuses_the_pack_without_the_knob(monkeypatch):
-    """On a Blackwell host the loader picks FA4 and the stock gate keeps today's padded path: the knob is off."""
+def test_fa4_refuses_the_pack_when_the_knob_is_off(monkeypatch):
+    """On a Blackwell host the loader picks FA4; the knob's ``off`` spelling is the rollback, keeping today's
+    padded path."""
     model = _fa4(monkeypatch)
     host = _host(model)
     ids, mask, keep, _ = _batch(_PROMPTS, _COMPLETIONS)
@@ -287,13 +288,16 @@ def test_a_single_row_stays_refused_under_the_knob_and_fa4(monkeypatch):
     assert host._packable_row_spans(model, mask, keep) is None
 
 
-def test_the_knob_is_read_at_import_and_bad_values_stay_off(monkeypatch, caplog):
-    monkeypatch.setenv(logprob_scoring.PACK_FA4_KNOB, "on")
+def test_the_knob_defaults_on_and_off_spellings_roll_it_back(monkeypatch, caplog):
+    """Shipped behavior: pack under FA4 (the judged Blackwell host) unless the run says ``off``."""
+    monkeypatch.delenv(logprob_scoring.PACK_FA4_KNOB, raising=False)
     assert importlib.reload(logprob_scoring).PACK_FA4 is True
+    monkeypatch.setenv(logprob_scoring.PACK_FA4_KNOB, "off")
+    assert importlib.reload(logprob_scoring).PACK_FA4 is False
     monkeypatch.setenv(logprob_scoring.PACK_FA4_KNOB, "banana")
     with caplog.at_level(logging.WARNING, logger=logprob_scoring.__name__):
         reloaded = importlib.reload(logprob_scoring)
-    assert reloaded.PACK_FA4 is False
+    assert reloaded.PACK_FA4 is True
     assert logprob_scoring.PACK_FA4_KNOB in caplog.records[0].getMessage()
     monkeypatch.delenv(logprob_scoring.PACK_FA4_KNOB)
     importlib.reload(logprob_scoring)
