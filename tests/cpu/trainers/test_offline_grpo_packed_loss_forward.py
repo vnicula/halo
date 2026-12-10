@@ -2,6 +2,7 @@
 """The offline GRPO trainer's packed loss forward: one varlen backbone call over the batch's real tokens, engaged only
 where the padded forward wastes positions, and the ``[b, C]`` log-prob grid the objective reads off it unchanged."""
 
+import importlib
 import logging
 import types
 
@@ -219,6 +220,83 @@ def test_the_mode_line_is_logged_once_per_process(monkeypatch, caplog):
     assert lines == [
         f"{_MODE_LINE} {int(mask.numel())} -> {int(mask.sum())} tokens ({int(mask.sum()) / mask.numel():.2f}x)"
     ]
+
+
+def _fa4(monkeypatch, *, row_positions: bool = False):
+    """A model whose selectors answer FA4: the attention the loader picks on a Blackwell host. The forward itself
+    still runs SDPA on the CPU — the tests pin the pack's gate, not the kernel."""
+    monkeypatch.setattr(logprob_scoring, "effective_attn_implementation", lambda config: "flash_attention_4")
+    monkeypatch.setattr(logprob_scoring, "attention_reads_row_positions", lambda config: row_positions)
+    return _tiny_qwen3()
+
+
+def test_fa4_refuses_the_pack_without_the_knob(monkeypatch):
+    """On a Blackwell host the loader picks FA4 and the stock gate keeps today's padded path: the knob is off."""
+    model = _fa4(monkeypatch)
+    host = _host(model)
+    ids, mask, keep, _ = _batch(_PROMPTS, _COMPLETIONS)
+    monkeypatch.setattr(logprob_scoring, "PACK_FA4", False)
+    assert host._packable_row_spans(model, mask, keep) is None
+
+
+def test_the_knob_packs_under_fa4_and_logs_it_once(monkeypatch, caplog):
+    model = _fa4(monkeypatch)
+    host = _host(model)
+    ids, mask, keep, _ = _batch(_PROMPTS, _COMPLETIONS)
+    monkeypatch.setattr(logprob_scoring, "PACK_FA4", True)
+    monkeypatch.setattr(logprob_scoring, "_reported_fa4_pack", False)
+    with caplog.at_level(logging.INFO, logger=logprob_scoring.__name__):
+        assert host._packable_row_spans(model, mask, keep) is not None
+        assert host._packable_row_spans(model, mask, keep) is not None
+    lines = [r.getMessage() for r in caplog.records if "under FA4" in r.getMessage()]
+    assert lines == [f"Packed loss forward under FA4 ({logprob_scoring.PACK_FA4_KNOB}=on)"]
+
+
+def test_the_loss_forward_packs_under_fa4_with_the_knob(monkeypatch):
+    """The whole chain under (simulated) FA4: one packed call, no attention mask, the padded forward's log-probs on
+    every real position (the grids' pad columns differ by design: the padded forward leaves non-zero values there,
+    the pack zero-fills them, and the objective masks both)."""
+    ids, mask, keep, completion_mask = _batch(_PROMPTS, _COMPLETIONS)
+    monkeypatch.setattr(logprob_scoring, "effective_attn_implementation", lambda config: "flash_attention_4")
+    monkeypatch.setattr(logprob_scoring, "attention_reads_row_positions", lambda config: False)
+    monkeypatch.setattr(logprob_scoring, "PACK_FA4", True)
+    stock, packed = _padded_forward(_tiny_qwen3(0)), _host(_tiny_qwen3(0))
+    calls = _backbone_calls(monkeypatch, packed.model)
+    real = completion_mask.bool()
+    torch.testing.assert_close(
+        packed._get_per_token_logps(packed.model, ids, mask, keep)[real],
+        stock._get_per_token_logps(stock.model, ids, mask, keep)[real],
+        **_TOL,
+    )
+    assert calls and all(mask_free for _, mask_free in calls)
+
+
+def test_row_position_families_stay_per_row_under_the_knob(monkeypatch):
+    model = _fa4(monkeypatch, row_positions=True)
+    host = _host(model)
+    ids, mask, keep, _ = _batch(_PROMPTS, _COMPLETIONS)
+    monkeypatch.setattr(logprob_scoring, "PACK_FA4", True)
+    assert host._packable_row_spans(model, mask, keep) is None
+
+
+def test_a_single_row_stays_refused_under_the_knob_and_fa4(monkeypatch):
+    model = _fa4(monkeypatch)
+    host = _host(model)
+    ids, mask, keep, _ = _batch([4], [3])
+    monkeypatch.setattr(logprob_scoring, "PACK_FA4", True)
+    assert host._packable_row_spans(model, mask, keep) is None
+
+
+def test_the_knob_is_read_at_import_and_bad_values_stay_off(monkeypatch, caplog):
+    monkeypatch.setenv(logprob_scoring.PACK_FA4_KNOB, "on")
+    assert importlib.reload(logprob_scoring).PACK_FA4 is True
+    monkeypatch.setenv(logprob_scoring.PACK_FA4_KNOB, "banana")
+    with caplog.at_level(logging.WARNING, logger=logprob_scoring.__name__):
+        reloaded = importlib.reload(logprob_scoring)
+    assert reloaded.PACK_FA4 is False
+    assert logprob_scoring.PACK_FA4_KNOB in caplog.records[0].getMessage()
+    monkeypatch.delenv(logprob_scoring.PACK_FA4_KNOB)
+    importlib.reload(logprob_scoring)
 
 
 if __name__ == "__main__":

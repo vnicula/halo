@@ -21,6 +21,7 @@ from halo.distributed.context_parallel.ulysses_model import find_ulysses_model
 from halo.distributed.expert_parallel.deepep.capacity import bump_forward_generation
 from halo.distributed.tensor_parallel.hf_plan import plan_shards_param
 from halo.distributed.tensor_parallel.local_linears import runs_local_forward
+from halo.env import env_str
 from halo.model_loading.tokenizer_setup import resolve_tokenizer
 from halo.models.attention.selection import effective_attn_implementation
 from halo.models.forward_capture import capturing_forward_outputs
@@ -155,6 +156,43 @@ def rows_forward_densely(model, batch_size: int) -> bool:
         or batch_size == 1
         or attention_reads_row_positions(config)
     )
+
+
+PACK_FA4_KNOB = "HALO_GRPO_PACK_FA4"
+
+
+def _read_pack_fa4() -> bool:
+    """``PACK_FA4_KNOB`` once at import: only ``on`` spellings allow packing under FA4; anything else stays off."""
+    raw = (env_str(PACK_FA4_KNOB, "off") or "off").strip().lower()
+    if raw in ("on", "1", "true"):
+        return True
+    if raw not in ("", "off", "0", "false"):
+        logger.warning(f"Ignoring invalid {PACK_FA4_KNOB}={raw!r}; packing under FA4 stays off.")
+    return False
+
+
+PACK_FA4 = _read_pack_fa4()
+
+
+def _fa4_arm_only(model) -> bool:
+    """Whether FA4 is the only reason :func:`rows_forward_densely` refuses: the packed varlen call forwards no
+    padding — the dense mandate is about padded batches — and it is the same production path the on-policy trainers
+    run under FA4 (``_chunked_logps_impl`` packs without the dense gate). A family whose attention reads a token's
+    row index stays per-row whatever the attention."""
+    config = getattr(model, "config", None)
+    return effective_attn_implementation(config) == "flash_attention_4" and not attention_reads_row_positions(config)
+
+
+_reported_fa4_pack = False
+
+
+def _report_fa4_pack() -> None:
+    """Say once per process, on the main rank, that the knob let a packed loss forward run under FA4."""
+    global _reported_fa4_pack
+    if _reported_fa4_pack or not is_global_main_process():
+        return
+    _reported_fa4_pack = True
+    logger.info(f"Packed loss forward under FA4 ({PACK_FA4_KNOB}=on)")
 
 
 def _completion_term_rows(
@@ -463,10 +501,16 @@ class LogprobScoringMixin(HiddenStateForwardMixin):
     def _packable_row_spans(self, unwrapped_model, attention_mask, logits_to_keep):
         """The host span table when packing the loss forward saves work, else ``None``: more than one row, one
         contiguous real span per row, and padding for the pack to remove. A single row keeps today's path whatever its
-        padding, and so does a family whose attention reads a token's row index or runs FA4."""
+        padding, and so does a family whose attention reads a token's row index; an FA4 model packs only under
+        ``HALO_GRPO_PACK_FA4=on`` (the packed call forwards no padding, and the on-policy path packs under FA4
+        without the dense gate)."""
         rows = attention_mask.size(0)
-        if rows < 2 or rows_forward_densely(unwrapped_model, rows):
+        if rows < 2:
             return None
+        if rows_forward_densely(unwrapped_model, rows):
+            if not (PACK_FA4 and _fa4_arm_only(unwrapped_model)):
+                return None
+            _report_fa4_pack()
         table = row_spans_on_device(attention_mask, logits_to_keep).cpu()
         if bool(table[:, RowSpan.MALFORMED].any()):
             return None
