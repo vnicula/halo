@@ -34,7 +34,7 @@ _engagement_reported = False
 
 def fused_qk_rope_enabled() -> bool:
     """Read per call, so an env flag set by the launcher reaches a model patched at import."""
-    return env_flag("HALO_QWEN3_FUSED_QK_ROPE", False)
+    return env_flag("HALO_QWEN3_FUSED_QK_ROPE", True)
 
 
 def _on_cuda(tensor: torch.Tensor) -> bool:
