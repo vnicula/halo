@@ -14,6 +14,7 @@ checkpoints them; CP owns token shards of the same rows, and every micro-batch d
 step's denominator."""
 
 import logging
+import platform
 from collections.abc import Callable
 from contextlib import contextmanager
 from typing import Any, Union
@@ -43,8 +44,10 @@ from halo.data.collators.offline_grpo import (
     OfflineGRPOCPDataCollatorWithPadding,
     OfflineGRPODataCollatorWithPadding,
 )
+from halo.diagnostics.phase_timers import Phase
 from halo.distributed.context_parallel.sequence_chunks import cp_chunk_bounds, cp_sum_rows
 from halo.distributed.parallelism_config import ParallelismConfig
+from halo.env import env_flag
 from halo.kernels.logprobs import LABEL_IGNORE_INDEX, loss_token_counts_per_row
 from halo.model_loading.parallel.frozen_models import place_and_freeze
 from halo.model_loading.parallel.peft_setup import peft_bf16_autocast, prepare_policy_model
@@ -84,9 +87,24 @@ from halo.trainers.grpo.offline.offline_rules import (
 )
 from halo.trainers.grpo.offline.pipeline_loss import OfflineGRPOPipelineMixin
 from halo.trainers.grpo.offline.reference import OfflineGRPOReferenceMixin
+from halo.trainers.grpo.phase_timing import PhaseTimedMixin
 from halo.trainers.metrics.world_metrics import WorldMetrics
 
 logger = logging.getLogger(__name__)
+
+# The phase timers the online GRPO trainers report behind their own config field; here the knob is the environment's.
+PHASE_TIMING_KNOB = "HALO_GRPO_PHASE_TIMING"
+
+
+def _host_identity() -> str:
+    """``platform.processor()`` and, on a host that has one, the CPU model line of ``/proc/cpuinfo``: the node class a
+    rate was measured on, which no artefact recorded before this line."""
+    try:
+        with open("/proc/cpuinfo", encoding="utf-8") as cpuinfo:
+            model = next((line.split(":", 1)[1].strip() for line in cpuinfo if line.startswith("model name")), "")
+    except OSError:
+        model = ""
+    return " / ".join(part for part in (platform.processor(), model) if part) or "unknown CPU"
 
 
 class OfflineGRPOTrainer(
@@ -94,6 +112,7 @@ class OfflineGRPOTrainer(
     OfflineGRPOPipelineMixin,
     GroupedLoaderMixin,
     OfflineGRPOReferenceMixin,
+    PhaseTimedMixin,
     DistributedTrainerMixin,
     Trainer,
 ):
@@ -288,6 +307,8 @@ class OfflineGRPOTrainer(
 
     def _finish_offline_init(self, train_dataset, eval_dataset) -> None:
         """Post-``Trainer`` setup, ending in the run-start reference sweep."""
+        self._log_host_identity()
+        self._wire_phase_timers()
         self.model.add_model_tags(self._tag_names)
         if self.ref_model is not None:
             place_and_freeze(self.ref_model, self.model)
@@ -304,6 +325,16 @@ class OfflineGRPOTrainer(
             if self.ref_model is not None:
                 self.ref_model.to("cpu")
                 self.ref_model = None
+
+    def _log_host_identity(self) -> None:
+        """One line, once per process on the main rank: the host a step's rate is measured on."""
+        if is_global_main_process():
+            logger.info(f"Host: {_host_identity()}")
+
+    def _wire_phase_timers(self) -> None:
+        """``PHASE_TIMING_KNOB``, read once at init: the online trainers' phase timers over this step, off by default."""
+        self._log_phase_times = env_flag(PHASE_TIMING_KNOB)
+        self._configure_phase_timers()
 
     def _loss_logits_width(self) -> LogitsWidth | None:
         """One logit past the completion is kept for the next-token shift. ``None`` under PP, where the last stage's
@@ -347,7 +378,10 @@ class OfflineGRPOTrainer(
         if return_outputs:
             raise ValueError("OfflineGRPOTrainer does not support returning outputs")
 
-        with peft_bf16_autocast(self._peft_has_been_casted_to_bf16, self.accelerator.device):
+        with (
+            self._phase_timers.span(Phase.LOSS_FORWARD),
+            peft_bf16_autocast(self._peft_has_been_casted_to_bf16, self.accelerator.device),
+        ):
             return self._compute_loss_inner(model, inputs, num_items_in_batch)
 
     def _compute_loss_inner(self, model, inputs, normalizer=None):
@@ -389,8 +423,9 @@ class OfflineGRPOTrainer(
     def _loss_forward_checkpointing(self, model, input_ids, attention_mask, logits_to_keep):
         """Places gradient checkpointing for this batch's train loss forward: off when the batch's saved activations fit
         the free device memory, today's full per-layer checkpointing when they do not. Inert outside a train-mode
-        forward with gradients (eval and reference scoring keep the flags the model was built with), under PP or CP,
-        whose stage owns its checkpointing, and on a model with no decoder stack to place on."""
+        forward with gradients, under PP or CP, whose stage owns its checkpointing, and with no decoder stack to place
+        on. The pack's span table is built once here, for the pricing, and armed for the scoring call this block
+        wraps so that call reads it instead of building the same table again."""
         if getattr(self, "_pp_runner", None) is not None or not torch.is_grad_enabled():
             yield
             return
@@ -398,25 +433,23 @@ class OfflineGRPOTrainer(
         if unwrapped is None:
             yield
             return
-        tokens = self._loss_forward_tokens(unwrapped, input_ids, attention_mask, logits_to_keep)
+        spans = (
+            self._packable_row_spans(unwrapped, attention_mask, logits_to_keep) if self._scores_full_logits else None
+        )
         dtype = next(unwrapped.parameters(), torch.empty(0)).dtype
-        placement = decide_placement(tokens, unwrapped, dtype, getattr(self.accelerator, "device", None))
+        placement = decide_placement(
+            self._loss_forward_tokens(input_ids, spans), unwrapped, dtype, getattr(self.accelerator, "device", None)
+        )
         report_placement(placement)
-        with placed_checkpointing(unwrapped, placement):
+        with placed_checkpointing(unwrapped, placement), self._scoring_with_row_spans(spans):
             yield
 
-    def _loss_forward_tokens(self, unwrapped_model, input_ids, attention_mask, logits_to_keep) -> int:
+    @staticmethod
+    def _loss_forward_tokens(input_ids, spans) -> int:
         """The token count this call's forward materializes: the flattened real count when the batch packs into one
-        varlen call, the padded numel when it does not. Asked of the pack's own predicate, so the priced call and the
-        made call cannot drift apart."""
-        spans = (
-            self._packable_row_spans(unwrapped_model, attention_mask, logits_to_keep)
-            if self._scores_full_logits
-            else None
-        )
-        if spans is not None:
-            return sum(hi - lo for lo, hi in spans[0])
-        return input_ids.numel()
+        varlen call, the padded numel when it does not. ``spans`` is the pack predicate's own table, so the priced call
+        and the made call cannot drift apart."""
+        return input_ids.numel() if spans is None else sum(hi - lo for lo, hi in spans[0])
 
     def _compute_cp_loss_inner(self, model, inputs, normalizer=None):
         """Reduce only each logical row's token sums. The scorer shifts the target at every shard boundary; reference

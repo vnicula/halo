@@ -199,20 +199,19 @@ def test_the_loss_forward_prices_a_packable_batch_at_its_real_tokens(model):
     widths), never the padded numel — a padded-numel regression here would silently flip the 6144x8 point back
     to full checkpointing (its padded estimate, 64.7 GiB at safety 2, does not fit) with every other test green."""
     host = types.SimpleNamespace()
-    host._scores_full_logits = True
+    host._given_row_spans = None
     host._packable_row_spans = types.MethodType(LogprobScoringMixin._packable_row_spans, host)
-    price = types.MethodType(OfflineGRPOTrainer._loss_forward_tokens, host)
+    pack = host._packable_row_spans
+    price = OfflineGRPOTrainer._loss_forward_tokens
     two_rows = torch.tensor([[0, 0, 1, 1, 1, 1, 0, 0], [1, 1, 1, 1, 1, 0, 0, 0]], dtype=torch.long)
     # Spans [2,6) and [0,5): 9 real tokens against 16 padded.
-    assert price(model, two_rows, two_rows, 2) == 9
-    # A single row never packs (its own width is its price), and the chunked path prices the padded numel.
-    assert price(model, two_rows[:1], two_rows[:1], 2) == 8
-    host._scores_full_logits = False
-    assert price(model, two_rows, two_rows, 2) == 16
-    host._scores_full_logits = True
+    assert price(two_rows, pack(model, two_rows, 2)) == 9
+    # A single row never packs (its own width is its price), and a scoring path that does not pack prices the numel.
+    assert price(two_rows[:1], pack(model, two_rows[:1], 2)) == 8
+    assert price(two_rows, None) == 16
     # A batch the pack predicate refuses (a hole in a row's mask) falls back to the padded numel too.
     holed = torch.tensor([[0, 1, 0, 1, 1, 1, 1, 1], [1, 1, 1, 1, 1, 0, 0, 0]], dtype=torch.long)
-    assert price(model, holed, holed, 2) == 16
+    assert price(holed, pack(model, holed, 2)) == 16
 
 
 if __name__ == "__main__":

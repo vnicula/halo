@@ -349,9 +349,10 @@ class LogprobScoringMixin(HiddenStateForwardMixin):
             yield self.model
 
     @contextmanager
-    def _scoring_with_row_spans(self, spans: tuple[list[tuple[int, int]], list[int]]) -> Iterator[None]:
+    def _scoring_with_row_spans(self, spans: tuple[list[tuple[int, int]], list[int]] | None) -> Iterator[None]:
         """The block's scoring forwards take ``spans`` (:func:`dense_row_spans` of the very mask they are handed) in
-        place of reading it again, for a caller that already holds them."""
+        place of reading it again, for a caller that already holds them; ``None`` arms nothing, so the pricing of a
+        batch whose pack it refused leaves the scoring call on its ordinary path."""
         self._given_row_spans = spans
         try:
             yield
@@ -534,10 +535,13 @@ class LogprobScoringMixin(HiddenStateForwardMixin):
 
     def _packable_row_spans(self, unwrapped_model, attention_mask, logits_to_keep):
         """The host span table when packing the loss forward saves work, else ``None``: more than one row, one
-        contiguous real span per row, and padding for the pack to remove. A single row keeps today's path whatever its
-        padding, and so does a family whose attention reads a token's row index; a dense-mandated batch packs only when
-        FA4 is the sole reason the dense path holds (``_fa4_arm_only``). ``HALO_GRPO_PACK_FA4=off`` is the master
-        rollback and refuses the pack on every host."""
+        contiguous real span per row, and padding to remove. A single row keeps today's path whatever its padding, and
+        so does a family whose attention reads a token's row index; a dense-mandated batch packs only when FA4 is the
+        sole reason the dense path holds (``_fa4_arm_only``). ``HALO_GRPO_PACK_FA4=off`` is the master rollback,
+        which refuses the pack on every host; a table a caller already built here is reused as it stands."""
+        built = self._given_row_spans
+        if built is not None:
+            return built
         rows = attention_mask.size(0)
         if rows < 2 or not PACK_FA4:
             return None
