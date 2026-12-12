@@ -5,7 +5,7 @@ import inspect
 import logging
 import weakref
 from collections.abc import Callable, Iterator, Sequence
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass, field
 from enum import IntEnum
 from typing import ClassVar
@@ -23,6 +23,7 @@ from halo.distributed.tensor_parallel.hf_plan import plan_shards_param
 from halo.distributed.tensor_parallel.local_linears import runs_local_forward
 from halo.env import env_str
 from halo.model_loading.tokenizer_setup import resolve_tokenizer
+from halo.models.attention.scoped_flash import resolve_packed_flash_impl, scoped_packed_flash_attention
 from halo.models.attention.selection import effective_attn_implementation
 from halo.models.forward_capture import capturing_forward_outputs
 from halo.models.introspection.modality import config_declares_multimodality
@@ -162,15 +163,16 @@ PACK_FA4_KNOB = "HALO_GRPO_PACK_FA4"
 
 
 def _read_pack_fa4() -> bool:
-    """``PACK_FA4_KNOB`` once at import: packing under FA4 is ON by default — measured exact on a Blackwell host
-    (step-1 loss −0.065%, digests identical) and 2.1x the padded path on RTX PRO 6000, the attention the judge's
-    B300 resolves; the on-policy path packs under FA4 already. ``off`` spellings roll it back."""
+    """``PACK_FA4_KNOB`` once at import: the packed loss forward is ON by default — measured exact on a Blackwell host
+    (step-1 loss −0.065%, digests identical) and 2.1x the padded path on RTX PRO 6000, the attention the judge's B300
+    resolves, and on a host whose model resolved a dense attention it forces an importable varlen flash build (FA3 on
+    Hopper). ``off`` spellings are the master rollback: no packing on any host. Invalid values keep it on."""
     raw = (env_str(PACK_FA4_KNOB, "on") or "on").strip().lower()
     if raw in ("on", "1", "true", ""):
         return True
     if raw in ("off", "0", "false"):
         return False
-    logger.warning(f"Ignoring invalid {PACK_FA4_KNOB}={raw!r}; packing under FA4 stays on.")
+    logger.warning(f"Ignoring invalid {PACK_FA4_KNOB}={raw!r}; packing stays on.")
     return True
 
 
@@ -196,6 +198,20 @@ def _report_fa4_pack() -> None:
         return
     _reported_fa4_pack = True
     logger.info(f"Packed loss forward under FA4 ({PACK_FA4_KNOB}=on)")
+
+
+_reported_forced_pack = False
+
+
+def _report_forced_pack(attn_impl: str, model_level: str | None) -> None:
+    """Say once per process, on the main rank, that the packed loss forward forced a varlen flash build on a model
+    level that resolved a dense one: the measure's proof that the pack ran on the upgraded kernel, beside the token
+    line :func:`report_packed_loss_forward` writes."""
+    global _reported_forced_pack
+    if _reported_forced_pack or not is_global_main_process():
+        return
+    _reported_forced_pack = True
+    logger.info(f"Packed loss forward forced to {attn_impl} (model-level {model_level})")
 
 
 def _completion_term_rows(
@@ -481,7 +497,9 @@ class LogprobScoringMixin(HiddenStateForwardMixin):
         """A full-logits trainer's TRAIN-mode loss forward as ONE flattened varlen backbone call over the batch's real
         tokens: the ``[b, logits_to_keep]`` log-probs, zero off each row's real completions, or ``None`` where the
         padded forward is kept. The caller falls back on ``None``, so a batch the pack does not save stays on exactly
-        the path it takes today."""
+        the path it takes today. Where the model level resolved a dense attention, an importable varlen flash build is
+        forced for this call (and for each checkpointed layer's recompute), so the flattened row reaches a varlen
+        kernel instead of a mem-efficient dense one."""
         if not (self.model.training and torch.is_grad_enabled()):
             return None
         unwrapped = self.accelerator.unwrap_model(model)
@@ -489,29 +507,42 @@ class LogprobScoringMixin(HiddenStateForwardMixin):
         if spans is None:
             return None
         report_packed_loss_forward(sum(hi - lo for lo, hi in spans[0]), attention_mask.numel())
-        logps, _ = self._chunked_forward_redirection(
-            model,
-            unwrapped,
-            self._packed_loss_logps_impl,
-            unwrapped,
-            input_ids,
-            attention_mask,
-            logits_to_keep,
-            spans,
-        )
+        forced = self._packed_flash_impl(unwrapped)
+        with scoped_packed_flash_attention(unwrapped, forced) if forced is not None else nullcontext():
+            logps, _ = self._chunked_forward_redirection(
+                model,
+                unwrapped,
+                self._packed_loss_logps_impl,
+                unwrapped,
+                input_ids,
+                attention_mask,
+                logits_to_keep,
+                spans,
+            )
         return logps
+
+    def _packed_flash_impl(self, unwrapped_model) -> str | None:
+        """The varlen flash implementation this packed loss forward forces, or ``None``. Nothing to force on the FA4
+        arm (already a varlen flash) or where no installed build answers; the attention reads the config at call time,
+        so the scope covers the forward, and the checkpoint wrap covers a recompute in backward."""
+        if _fa4_arm_only(unwrapped_model):
+            return None
+        attn_impl = resolve_packed_flash_impl(unwrapped_model)
+        if attn_impl is not None:
+            _report_forced_pack(attn_impl, effective_attn_implementation(getattr(unwrapped_model, "config", None)))
+        return attn_impl
 
     def _packable_row_spans(self, unwrapped_model, attention_mask, logits_to_keep):
         """The host span table when packing the loss forward saves work, else ``None``: more than one row, one
         contiguous real span per row, and padding for the pack to remove. A single row keeps today's path whatever its
-        padding, and so does a family whose attention reads a token's row index; an FA4 model packs by default
-        (``HALO_GRPO_PACK_FA4=off`` rolls it back: the packed call forwards no padding, the on-policy path packs
-        under FA4 without the dense gate, and it measured exact on a Blackwell host)."""
+        padding, and so does a family whose attention reads a token's row index; a dense-mandated batch packs only when
+        FA4 is the sole reason the dense path holds (``_fa4_arm_only``). ``HALO_GRPO_PACK_FA4=off`` is the master
+        rollback and refuses the pack on every host."""
         rows = attention_mask.size(0)
-        if rows < 2:
+        if rows < 2 or not PACK_FA4:
             return None
         if rows_forward_densely(unwrapped_model, rows):
-            if not (PACK_FA4 and _fa4_arm_only(unwrapped_model)):
+            if not _fa4_arm_only(unwrapped_model):
                 return None
             _report_fa4_pack()
         table = row_spans_on_device(attention_mask, logits_to_keep).cpu()
