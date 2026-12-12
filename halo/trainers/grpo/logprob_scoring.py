@@ -15,15 +15,13 @@ import torch.nn.functional as F
 from torch import nn
 from trl import GRPOTrainer
 from trl.extras.profiling import profiling_decorator
-from trl.trainer.utils import selective_log_softmax
 
 from halo.distributed.context_parallel.sequence_chunks import cp_shift_against_full_labels
 from halo.distributed.context_parallel.ulysses_model import find_ulysses_model
 from halo.distributed.expert_parallel.deepep.capacity import bump_forward_generation
 from halo.distributed.tensor_parallel.hf_plan import plan_shards_param
 from halo.distributed.tensor_parallel.local_linears import runs_local_forward
-from halo.env import env_flag, env_str
-from halo.kernels.fused_head_logprobs import fused_head_logprobs, fused_head_logps_enabled
+from halo.env import env_str
 from halo.model_loading.tokenizer_setup import resolve_tokenizer
 from halo.models.attention.scoped_flash import resolve_packed_flash_impl, scoped_packed_flash_attention
 from halo.models.attention.selection import effective_attn_implementation
@@ -37,7 +35,6 @@ from halo.models.segment_markers import segment_markers_for
 from halo.runtime.collectives import barrier
 from halo.runtime.consensus import rank_consensus
 from halo.runtime.ranks import is_global_main_process
-from halo.trainers.activation_memory import free_device_bytes
 from halo.trainers.full_logits_memory import LogitsWidth, verify_full_logits_fit
 from halo.trainers.grpo.packed_forward import build_packed_rows
 from halo.trainers.head_projection import HeadProjector, OutputEmbedding, resolve_output_embedding
@@ -181,12 +178,6 @@ def _read_pack_fa4() -> bool:
 
 PACK_FA4 = _read_pack_fa4()
 
-# The packed arm's completion-token count at which the fused head sweep takes over from route A: above the widest
-# single-row (x1) width the row measures (1,084 logit rows) and below the packed x8 batch (2,624 tokens, 3,036 over the
-# 100-batch sample), and the width where the 4090 probe first reads a win over route A's fwd+bwd
-# (compete/tools/probe_triton_selective_head_logprobs.py: 0.680x at 2,048, 0.699x at the packed 2,624 tokens).
-FUSED_HEAD_LOGPS_MIN_ROWS = 2048
-
 
 def _fa4_arm_only(model) -> bool:
     """Whether FA4 is the only reason :func:`rows_forward_densely` refuses: the packed varlen call forwards no
@@ -221,55 +212,6 @@ def _report_forced_pack(attn_impl: str, model_level: str | None) -> None:
         return
     _reported_forced_pack = True
     logger.info(f"Packed loss forward forced to {attn_impl} (model-level {model_level})")
-
-
-_reported_fused_head_logps = False
-
-
-def _report_fused_head_logps(rows: int) -> None:
-    """Say once per process, on the main rank, that the packed arm's head rows ran on the fused sweep: the measure's
-    proof that the arm engaged, beside the pack's token line."""
-    global _reported_fused_head_logps
-    if _reported_fused_head_logps or not is_global_main_process():
-        return
-    _reported_fused_head_logps = True
-    logger.info("Fused head logprobs: %d rows on the fused sweep (HALO_GRPO_FUSED_HEAD_LOGPS=on)", rows)
-
-
-STOCK_HEAD_LOGPS_KNOB = "HALO_GRPO_STOCK_HEAD_LOGPS"
-
-# What the stock plane occupies at its peak, as multiples of one ``[rows, V]`` plane: the forward's logits the
-# selective gathers from, the log-softmax autograd keeps for the backward, and a 1.3x allowance for the softmax's own
-# transients. Route A exists because it never builds the plane, so the arm is refused (not warned) when it does not fit.
-_STOCK_HEAD_PLANE_FACTOR = 2 * 1.3
-
-
-def stock_head_logps_enabled() -> bool:
-    """``STOCK_HEAD_LOGPS_KNOB``, read per call: off, both armed head-scoring sites keep the chunked sweep they run."""
-    return env_flag(STOCK_HEAD_LOGPS_KNOB, False)
-
-
-def _plane_on_cuda(scaled: torch.Tensor, weight: torch.Tensor) -> bool:
-    """Whether the plane's rows and the head's weight sit on a CUDA device: the stock arm's non-CUDA refusal."""
-    return scaled.is_cuda and weight.is_cuda
-
-
-def _plane_logit_bytes(scaled: torch.Tensor, weight: torch.Tensor) -> int:
-    """Bytes one logit takes in the plane: the dtype ``F.linear`` promotes its operands to (2 for a bf16 head)."""
-    return torch.promote_types(scaled.dtype, weight.dtype).itemsize
-
-
-_reported_stock_head_plane = False
-
-
-def _report_stock_head_plane(rows: int) -> None:
-    """Say once per process, on the main rank, that the armed head rows ran on the stock full-logits plane: the
-    measure's proof that the arm engaged, in the family of the pack's own lines."""
-    global _reported_stock_head_plane
-    if _reported_stock_head_plane or not is_global_main_process():
-        return
-    _reported_stock_head_plane = True
-    logger.info("Stock head plane: %d rows on the full logits plane (HALO_GRPO_STOCK_HEAD_LOGPS=on)", rows)
 
 
 def _completion_term_rows(
@@ -496,12 +438,7 @@ class LogprobScoringMixin(HiddenStateForwardMixin):
             if not dense:
                 hidden = self._backbone_hidden_state(unwrapped_model, ids, mask, logits_to_keep)  # (b, ltk, H)
                 inputs = head.head_inputs(hidden)
-                # This arm serves a chunked-probs config (CP, a pipeline's last stage, any row with the flag on), and
-                # the stock plane is a target of the knob here too; this row's own single-row batches never get here.
-                scored = self._stock_head_logps(inputs, targets, head, compute_entropy)
-                logps, entropies = (
-                    scored if scored is not None else head.logprobs(inputs, targets, self.temperature, compute_entropy)
-                )
+                logps, entropies = head.logprobs(inputs, targets, self.temperature, compute_entropy)
                 all_logps.append(logps)
                 all_entropies.append(entropies)
                 if term is not None:
@@ -537,76 +474,11 @@ class LogprobScoringMixin(HiddenStateForwardMixin):
         hidden = self._packed_hidden_state(unwrapped_model, rows)
         completion_ids = self._scored_targets(input_ids[:, -logits_to_keep:], slice(None))
         targets = torch.cat([row_ids[:width] for row_ids, width in zip(completion_ids, widths, strict=True)])
-        inputs = head.head_inputs(hidden)
-        # The stock full-logits plane first: with both head knobs on it wins, since the probe measured it faster than
-        # the fused sweep too, and each refusal here falls through to the fused hook and then to route A.
-        scored = self._stock_head_logps(inputs, targets, head, compute_entropy)
-        if scored is None:
-            logps = self._fused_head_logps(inputs, targets, head, compute_entropy)
-            if logps is None:
-                logps, entropies = head.logprobs(inputs, targets, self.temperature, compute_entropy)
-            else:
-                entropies = None
-        else:
-            logps, entropies = scored
+        logps, entropies = head.logprobs(head.head_inputs(hidden), targets, self.temperature, compute_entropy)
         return (
             _completion_window(logps.split(widths), logits_to_keep),
             _completion_window(entropies.split(widths), logits_to_keep) if compute_entropy else None,
         )
-
-    def _stock_head_logps(self, inputs, targets, head, compute_entropy) -> tuple[torch.Tensor, None] | None:
-        """``(logps, None)`` of ``targets`` off the plain ``[rows, V]`` logits plane, or ``None`` where today's route
-        stays: the knob off, a host that is not CUDA, entropy wanted (TRL's selective returns log-probs only), a
-        temperature other than the row's 1.0 (the plane applies no scaling of its own), a head the plane would score
-        differently (a LoRA delta on the output embedding route A folds low-rank, a logit scale, a softcap), a target
-        that is not one id per row, an input outside the plain weight+bias contract, or a plane the free device memory
-        does not hold. Route A's no-plane profile is why that last guard refuses rather than warns.
-
-        Both armed sites take it: the packed arm, and the per-row arm a chunked-probs config scores. A site that never
-        runs on a row is not a refusal — this row's single-row batches take the trainer's own stock branch, below the
-        chunked scorer altogether.
-        """
-        if not stock_head_logps_enabled() or compute_entropy or self.temperature != 1.0:
-            return None
-        if head.adapters or head.transform.logit_scale is not None or head.transform.softcap is not None:
-            return None
-        if self._armed_candidate_ids is not None or len(inputs) != 1:
-            return None
-        (scaled,) = inputs
-        if scaled.shape[:-1] != targets.shape or scaled.size(-1) != head.weight.size(1):
-            return None
-        if targets.dtype != torch.long or head.weight.dim() != 2:
-            return None
-        if head.bias is not None and head.bias.shape != (head.width,):
-            return None
-        if not _plane_on_cuda(scaled, head.weight):
-            return None
-        rows = targets.numel()
-        plane = rows * head.width * _plane_logit_bytes(scaled, head.weight)
-        free = free_device_bytes(scaled.device)
-        if free is not None and _STOCK_HEAD_PLANE_FACTOR * plane > free:
-            return None
-        logps = selective_log_softmax(F.linear(scaled, head.weight, head.bias), targets)
-        _report_stock_head_plane(rows)
-        return logps, None
-
-    def _fused_head_logps(self, inputs, targets, head, compute_entropy) -> torch.Tensor | None:
-        """``[M]`` log-probs of the packed arm's rows from the fused head sweep, or ``None`` where today's route stays:
-        the knob off, a batch below :data:`FUSED_HEAD_LOGPS_MIN_ROWS`, a head the kernel would score differently (a
-        LoRA delta on the output embedding, a logit scale or softcap), an armed candidate set's ``[rows, 1 + K]``
-        targets, or entropy wanted. The x1 point never reaches here: a single row does not pack."""
-        if not fused_head_logps_enabled() or compute_entropy:
-            return None
-        if self._armed_candidate_ids is not None or head.adapters:
-            return None
-        if head.transform.logit_scale is not None or head.transform.softcap is not None:
-            return None
-        if targets.numel() < FUSED_HEAD_LOGPS_MIN_ROWS:
-            return None
-        logps = fused_head_logprobs(inputs[0], head.weight, head.bias, targets, self.temperature)
-        if logps is not None:
-            _report_fused_head_logps(targets.numel())
-        return logps
 
     def _packed_hidden_state(self, unwrapped_model, rows):
         """Hidden states at the rows' scored positions, from one backbone call under one EP capacity scope."""
