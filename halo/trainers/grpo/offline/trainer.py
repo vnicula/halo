@@ -46,7 +46,6 @@ from halo.data.collators.offline_grpo import (
 from halo.distributed.context_parallel.sequence_chunks import cp_chunk_bounds, cp_sum_rows
 from halo.distributed.parallelism_config import ParallelismConfig
 from halo.kernels.logprobs import LABEL_IGNORE_INDEX, loss_token_counts_per_row
-from halo.model_loading.liger.native_norm_scope import scoped_native_body_norms
 from halo.model_loading.parallel.frozen_models import place_and_freeze
 from halo.model_loading.parallel.peft_setup import peft_bf16_autocast, prepare_policy_model
 from halo.model_loading.parallel.whole_model import resolve_trainer_model
@@ -403,7 +402,7 @@ class OfflineGRPOTrainer(
         dtype = next(unwrapped.parameters(), torch.empty(0)).dtype
         placement = decide_placement(tokens, unwrapped, dtype, getattr(self.accelerator, "device", None))
         report_placement(placement)
-        with placed_checkpointing(unwrapped, placement), scoped_native_body_norms(unwrapped):
+        with placed_checkpointing(unwrapped, placement):
             yield
 
     def _loss_forward_tokens(self, unwrapped_model, input_ids, attention_mask, logits_to_keep) -> int:
