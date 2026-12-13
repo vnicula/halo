@@ -66,7 +66,7 @@ def test_the_emitted_set_is_what_transformers_derives(monkeypatch):
 
 
 def test_the_knob_off_emits_todays_empty_dict(monkeypatch):
-    monkeypatch.delenv(VARLEN_KWARGS_KNOB, raising=False)
+    monkeypatch.setenv(VARLEN_KWARGS_KNOB, "off")
     assert packed_row_segment_kwargs(_packed_row(), _dense_qwen3()) == {}
 
 
@@ -88,7 +88,7 @@ def test_the_knob_on_leaves_a_row_that_does_not_restart_to_transformers(monkeypa
 
 
 def test_a_seq_idx_family_keeps_its_marker_beside_the_set(monkeypatch):
-    monkeypatch.delenv(VARLEN_KWARGS_KNOB, raising=False)
+    monkeypatch.setenv(VARLEN_KWARGS_KNOB, "off")
     markers = SegmentMarkers(seq_idx=True)
     alone = packed_row_segment_kwargs(_packed_row(), markers)
     assert sorted(alone) == ["seq_idx"]
@@ -117,7 +117,7 @@ def _logits_and_counts(model, rows) -> tuple[torch.Tensor, dict[str, int]]:
 def test_no_layer_derives_the_set_and_the_forward_is_unchanged(monkeypatch):
     """Same kernel arguments by construction: the probes go and the logits stay bitwise where they were."""
     model = tiny_model("qwen3", FA2)
-    monkeypatch.delenv(VARLEN_KWARGS_KNOB, raising=False)
+    monkeypatch.setenv(VARLEN_KWARGS_KNOB, "off")
     derived_logits, derived = _logits_and_counts(model, _built_rows())
     monkeypatch.setenv(VARLEN_KWARGS_KNOB, "on")
     handed_logits, handed = _logits_and_counts(model, _built_rows())

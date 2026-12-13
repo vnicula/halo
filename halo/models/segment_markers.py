@@ -265,12 +265,12 @@ VARLEN_KWARGS_KNOB = "HALO_PACKED_VARLEN_KWARGS"
 
 def packed_row_segment_kwargs(position_ids: torch.Tensor, markers: SegmentMarkers) -> dict[str, torch.Tensor | int]:
     """Built from a single host copy of ``position_ids``. Empty for a row whose positions do not restart. With
-    ``HALO_PACKED_VARLEN_KWARGS`` on (read here, off by default) the flash varlen set joins it for a family whose
+    ``HALO_PACKED_VARLEN_KWARGS`` (read here, on by default) the flash varlen set joins it for a family whose
     mixers do not ask for it: each attention layer would otherwise derive it from ``position_ids`` instead."""
     host = position_ids.cpu()
     if not positions_restart(host):
         return {}
-    if env_flag(VARLEN_KWARGS_KNOB):
+    if env_flag(VARLEN_KWARGS_KNOB, True):
         markers = SegmentMarkers(seq_idx=markers.seq_idx, cu_seq_lens=True)
     kwargs = segment_marker_kwargs(host, markers)
     # The q and k entries of the varlen set are one tensor, copied once.
