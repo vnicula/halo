@@ -9,6 +9,7 @@ from typing import Any
 import torch
 from transformers.utils.import_utils import is_causal_conv1d_available, is_flash_linear_attention_available
 
+from halo.env import env_flag
 from halo.log import warn_once
 from halo.models.attention.layout import (
     compressed_layer_types,
@@ -259,11 +260,18 @@ def single_row_varlen_kwargs(batch: Mapping[str, Any]) -> dict[str, torch.Tensor
     return segment_marker_kwargs(torch.arange(input_ids.shape[1]).unsqueeze(0), SegmentMarkers(cu_seq_lens=True))
 
 
+VARLEN_KWARGS_KNOB = "HALO_PACKED_VARLEN_KWARGS"
+
+
 def packed_row_segment_kwargs(position_ids: torch.Tensor, markers: SegmentMarkers) -> dict[str, torch.Tensor | int]:
-    """Built from a single host copy of ``position_ids``. Empty for a row whose positions do not restart."""
+    """Built from a single host copy of ``position_ids``. Empty for a row whose positions do not restart. With
+    ``HALO_PACKED_VARLEN_KWARGS`` on (read here, off by default) the flash varlen set joins it for a family whose
+    mixers do not ask for it: each attention layer would otherwise derive it from ``position_ids`` instead."""
     host = position_ids.cpu()
     if not positions_restart(host):
         return {}
+    if env_flag(VARLEN_KWARGS_KNOB):
+        markers = SegmentMarkers(seq_idx=markers.seq_idx, cu_seq_lens=True)
     kwargs = segment_marker_kwargs(host, markers)
     # The q and k entries of the varlen set are one tensor, copied once.
     tensors = {id(value): value for value in kwargs.values() if isinstance(value, torch.Tensor)}
