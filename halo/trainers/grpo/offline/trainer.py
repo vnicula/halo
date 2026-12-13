@@ -49,7 +49,6 @@ from halo.distributed.context_parallel.sequence_chunks import cp_chunk_bounds, c
 from halo.distributed.parallelism_config import ParallelismConfig
 from halo.env import env_flag
 from halo.kernels.logprobs import LABEL_IGNORE_INDEX, loss_token_counts_per_row
-from halo.model_loading.liger.native_norm_scope import scoped_native_body_norms
 from halo.model_loading.parallel.frozen_models import place_and_freeze
 from halo.model_loading.parallel.peft_setup import peft_bf16_autocast, prepare_policy_model
 from halo.model_loading.parallel.whole_model import resolve_trainer_model
@@ -515,13 +514,6 @@ class OfflineGRPOTrainer(
         else:
             selected_logps, _ = self._chunked_completion_logps(model, input_ids, attention_mask, logits_to_keep)
         return selected_logps
-
-    def _packed_loss_logps_impl(self, unwrapped_model, input_ids, attention_mask, logits_to_keep, spans):
-        """The packed loss forward's body norms on torch's fused RMSNorm, for this one call: nothing reaches this
-        method unless the pack engaged, so the padded fallback, a no-grad pass and PP keep the flags they were
-        built with."""
-        with scoped_native_body_norms(unwrapped_model):
-            return super()._packed_loss_logps_impl(unwrapped_model, input_ids, attention_mask, logits_to_keep, spans)
 
     @property
     def _scores_full_logits(self) -> bool:
